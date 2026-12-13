@@ -1,0 +1,105 @@
+# =============================================================================
+# Googly — GDG Kathmandu Community AI Workspace
+# Docker Compose Stack (SQLite default, optional PostgreSQL via --profile)
+#
+# Quick Start (SQLite):
+#   cp .env.example .env
+#   docker compose up --build
+#
+# Production / Multi-user (PostgreSQL 16):
+#   Set DATABASE_URL=postgresql+psycopg://googly:googly@postgres:5432/googly in .env
+#   docker compose --profile postgres up --build
+# =============================================================================
+
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    image: googly-backend:latest
+    container_name: googly-backend
+    restart: unless-stopped
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      APP_BASE_URL: ${APP_BASE_URL:-http://localhost:8000}
+      FRONTEND_BASE_URL: ${FRONTEND_BASE_URL:-http://localhost:3000}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      DATABASE_URL: ${DATABASE_URL:-sqlite+aiosqlite:///./data/googly.db}
+      GOOGLY_SECRET_KEY: ${GOOGLY_SECRET_KEY:-change-me-to-a-long-random-secret-at-least-32-chars}
+      DEVFEST_SEED_DIR: /seed/devfest-nepal-2026
+      SEED_SOURCE_DIR: /seed/devfest-nepal-2026
+    volumes:
+      - ./data:/app/data
+      - ../devfest-nepal-2026:/seed/devfest-nepal-2026:ro
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import sys, urllib.request; resp = urllib.request.urlopen('http://localhost:8000/api/v1/health', timeout=4); sys.exit(0 if resp.status == 200 else 1)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+    image: googly-frontend:latest
+    container_name: googly-frontend
+    restart: unless-stopped
+    ports:
+      - "${FRONTEND_PORT:-3000}:3000"
+    environment:
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "wget",
+          "--no-verbose",
+          "--tries=1",
+          "--spider",
+          "http://127.0.0.1:3000/",
+        ]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: googly-postgres
+    profiles:
+      - postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-googly}
+      POSTGRES_USER: ${POSTGRES_USER:-googly}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-googly}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-googly} -d ${POSTGRES_DB:-googly}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  postgres_data:
+    driver: local

@@ -1,0 +1,54 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "googly-backend"
+version = "0.1.0"
+description = "Googly — GDG Kathmandu Community AI Workspace Backend"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.162.5",
+    "uvicorn[standard]>=0.54.0",
+    "sqlalchemy[asyncio]>=2.0.59",
+    "aiosqlite>=0.22.1",
+    "psycopg[binary]>=3.3.10",
+    "alembic>=1.20.1",
+    "pydantic>=2.14.4",
+    "pydantic-settings>=2.15.0",
+    "pyjwt[crypto]>=2.15.1",
+    "passlib>=1.9.6",
+    "argon2-cffi>=25.1.0",
+    "bcrypt>=5.1.0",
+    "cryptography>=51.0.1",
+    "httpx>=0.29.0",
+    "sse-starlette>=3.5.1",
+    "python-multipart>=0.0.32",
+    "email-validator>=2.4.0",
+    "google-genai>=2.33.0",
+    "google-auth>=2.63.4",
+    "google-auth-oauthlib>=1.5.0",
+    "google-api-python-client>=2.204.0",
+    "google-cloud-firestore>=2.16.0",
+    "mcp>=2.3.0",
+    "pillow>=10.0.0",
+]
+
+[project.optional-dependencies]
+antigravity = [
+    "google-antigravity>=0.1.24",
+]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.25.0",
+    "ruff>=0.8.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["app"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["."]

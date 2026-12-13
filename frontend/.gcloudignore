@@ -1,0 +1,13 @@
+# Cloud Build / `gcloud run deploy --source ./frontend` ignore rules.
+
+node_modules/
+.next/
+out/
+.env
+.env.*
+*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.git/
+.DS_Store

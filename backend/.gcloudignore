@@ -1,0 +1,20 @@
+# Cloud Build / `gcloud run deploy --source ./backend` ignore rules.
+# NOTE: `seed_bundle/` is intentionally INCLUDED so Cloud Run containers
+# bootstrap with the curated non-PII DevFest Nepal 2026 knowledge base & assets.
+# Run `../scripts/prepare-cloud-seed.sh` before deploying.
+
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+data/
+tests/
+.env
+.env.*
+.git/
+.DS_Store
