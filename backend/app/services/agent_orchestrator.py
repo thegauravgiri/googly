@@ -4,12 +4,14 @@ import os
 
 import base64
 import json
+import logging
 import re
 import time
 import uuid
 from collections.abc import AsyncGenerator
 from typing import Any
 
+import httpx
 from google.genai import errors as genai_errors
 from google.genai import types
 from sqlalchemy import and_, func, or_, select
@@ -78,6 +80,7 @@ from app.services.spaces_service import get_active_space_ids
 
 MAX_TOOL_ROUNDS = 8
 MAX_HISTORY_MESSAGES = 24
+logger = logging.getLogger("googly.orchestrator")
 _SAFE_IDENT_RE = re.compile(r"[^a-zA-Z0-9_]+")
 _ASSET_URL_RE = re.compile(r"/api/v1/assets/([0-9a-fA-F-]{36})")
 
@@ -1899,6 +1902,7 @@ async def stream_chat_turn(
             {"stage": "loading_skills", "label": f"Loading {len(effective_skills)} active skill(s)..."},
         )
 
+    t_turn_start = time.perf_counter()
     system_instruction, citations = await assemble_context(
         db,
         user=user,
@@ -1909,6 +1913,7 @@ async def stream_chat_turn(
         referenced_doc_ids=referenced_doc_ids or [],
         eager_kb_retrieval=False,
     )
+    t_assemble_ms = int((time.perf_counter() - t_turn_start) * 1000)
 
     if citations:
         yield format_sse_event("citations", {"citations": citations})
@@ -2014,9 +2019,12 @@ async def stream_chat_turn(
         "artifact_ids": [],
         "citations": list(citations),
     }
+    first_token_ms: int | None = None
+    rounds_run = 0
 
     try:
         for _round in range(MAX_TOOL_ROUNDS):
+            rounds_run = _round + 1
             yield format_sse_event(
                 "status",
                 {"stage": "thinking", "label": f"Generating with {effective_model}..."},
@@ -2059,6 +2067,8 @@ async def stream_chat_turn(
                             else:
                                 if not streamed_any_token:
                                     streamed_any_token = True
+                                    if first_token_ms is None:
+                                        first_token_ms = int((time.perf_counter() - t_turn_start) * 1000)
                                     yield format_sse_event(
                                         "status",
                                         {"stage": "streaming", "label": "Writing response..."},
@@ -2155,11 +2165,30 @@ async def stream_chat_turn(
         err_msg = scrub_secret_from_text(
             str(getattr(exc, "message", None) or exc), resolved_creds.api_key
         )
+        err_code_num = getattr(exc, "code", None)
+        if err_code_num == 429 or "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg:
+            yield format_sse_event(
+                "error",
+                {
+                    "message": "Gemini API rate limit reached (429). Wait a few seconds and try again, or switch models in the composer.",
+                    "code": "GEMINI_RATE_LIMITED",
+                },
+            )
+            return
         yield format_sse_event(
             "error",
             {
                 "message": f"Gemini API error ({effective_model}): {err_msg}",
                 "code": "GEMINI_API_ERROR",
+            },
+        )
+        return
+    except (TimeoutError, httpx.TimeoutException):
+        yield format_sse_event(
+            "error",
+            {
+                "message": "Gemini timed out waiting for a response. Please try again.",
+                "code": "GEMINI_TIMEOUT",
             },
         )
         return
@@ -2174,12 +2203,31 @@ async def stream_chat_turn(
         return
     except Exception as exc:
         safe_exc = scrub_secret_from_text(str(exc), resolved_creds.api_key)
+        if "timeout" in safe_exc.lower() or "timed out" in safe_exc.lower():
+            yield format_sse_event(
+                "error",
+                {
+                    "message": "Gemini timed out waiting for a response. Please try again.",
+                    "code": "GEMINI_TIMEOUT",
+                },
+            )
+            return
         yield format_sse_event(
             "error",
             {"message": f"Unexpected AI orchestration error: {safe_exc}", "code": "AI_ORCHESTRATION_ERROR"},
         )
         return
     finally:
+        logger.info(
+            "chat_stream chat=%s model=%s assemble_ms=%d first_token_ms=%s total_ms=%d rounds=%d tools=%d",
+            chat.id,
+            effective_model,
+            t_assemble_ms,
+            first_token_ms,
+            int((time.perf_counter() - t_turn_start) * 1000),
+            rounds_run,
+            len(recorded_tool_calls),
+        )
         try:
             client.close()
         except Exception:

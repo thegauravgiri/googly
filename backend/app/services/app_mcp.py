@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from sqlalchemy import and_, or_, select
@@ -29,6 +30,19 @@ from app.schemas import (
     serialize_skill,
 )
 from app.security import GooglyError, validate_reference_url
+from app.services.google_docs import (
+    add_slide_to_presentation,
+    append_google_sheet_rows,
+    append_text_to_google_doc,
+    list_google_docs,
+    list_google_sheets,
+    list_google_slides,
+    read_google_doc_markdown,
+    read_google_presentation,
+    read_google_sheet,
+    update_google_doc,
+    update_google_sheet_values,
+)
 from app.services.kb_service import (
     create_kb_document,
     get_kb_doc_by_id_or_slug,
@@ -48,7 +62,7 @@ MCP_SERVER_VERSION = "1.0.0"
 MCP_PROTOCOL_VERSION = "2025-03-26"
 
 
-# Exact 13 MCP Tools Contract (ARCHITECTURE.md §6.2 + Event Spaces)
+# Googly MCP Tools Contract (24 tools: Workspace + Event Spaces + Google Docs/Sheets/Slides)
 MCP_TOOL_CATALOG: list[dict[str, Any]] = [
     {
         "name": "list_spaces",
@@ -301,6 +315,165 @@ MCP_TOOL_CATALOG: list[dict[str, Any]] = [
             "required": ["chat_id_or_slug"],
         },
     },
+    {
+        "name": "list_google_docs",
+        "required_scope": "kb:read",
+        "description": "List Google Docs shared with the Googly workspace account or connected organizer.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Optional filename/text search filter"},
+                "page_size": {"type": "integer", "default": 20, "minimum": 1, "maximum": 100},
+            },
+        },
+    },
+    {
+        "name": "read_google_doc",
+        "required_scope": "kb:read",
+        "description": "Read a Google Doc as Markdown (including all tabs and tables) by file ID or Google Docs URL.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file_id": {"type": "string", "description": "Google Doc file ID or full docs.google.com URL"},
+            },
+            "required": ["file_id"],
+        },
+    },
+    {
+        "name": "append_google_doc",
+        "required_scope": "kb:write",
+        "description": "Append text or Markdown notes to the end of an existing Google Doc (requires Editor access).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file_id": {"type": "string", "description": "Google Doc file ID or full docs.google.com URL"},
+                "text": {"type": "string", "description": "Text to append to the document"},
+            },
+            "required": ["file_id", "text"],
+        },
+    },
+    {
+        "name": "update_google_doc",
+        "required_scope": "kb:write",
+        "description": (
+            "Edit an existing Google Doc by replacing the full body (content_text) or performing find-and-replace "
+            "(replace_text + with_text). Requires Editor access."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file_id": {"type": "string", "description": "Google Doc file ID or full docs.google.com URL"},
+                "content_text": {"type": "string", "description": "Full replacement body text (optional)"},
+                "replace_text": {"type": "string", "description": "Exact substring to replace (optional)"},
+                "with_text": {"type": "string", "description": "Replacement text for replace_text (optional)"},
+                "match_case": {"type": "boolean", "default": False},
+            },
+            "required": ["file_id"],
+        },
+    },
+    {
+        "name": "list_google_sheets",
+        "required_scope": "kb:read",
+        "description": "List Google Sheets shared with the Googly workspace account or connected organizer.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Optional spreadsheet search filter"},
+                "page_size": {"type": "integer", "default": 20, "minimum": 1, "maximum": 100},
+            },
+        },
+    },
+    {
+        "name": "read_google_sheet",
+        "required_scope": "kb:read",
+        "description": (
+            "Read a Google Sheet as structured values + Markdown table by spreadsheet ID or URL. "
+            "Omit range_a1 to read across all tabs."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "spreadsheet_id": {"type": "string", "description": "Google Sheet ID or full docs.google.com URL"},
+                "range_a1": {"type": "string", "description": "Optional A1 range (e.g. 'Speakers!A1:F50')"},
+            },
+            "required": ["spreadsheet_id"],
+        },
+    },
+    {
+        "name": "append_google_sheet_rows",
+        "required_scope": "kb:write",
+        "description": "Append one or more rows to a Google Sheet range (e.g. 'Speakers!A:D'). Requires Editor access.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "spreadsheet_id": {"type": "string", "description": "Google Sheet ID or full docs.google.com URL"},
+                "range_a1": {"type": "string", "description": "Target A1 range (e.g. 'Sheet1!A:D')"},
+                "rows": {
+                    "type": "array",
+                    "items": {"type": "array", "items": {"type": "string"}},
+                    "description": "2D array of rows to append",
+                },
+            },
+            "required": ["spreadsheet_id", "range_a1", "rows"],
+        },
+    },
+    {
+        "name": "update_google_sheet_values",
+        "required_scope": "kb:write",
+        "description": "Write/overwrite values in a Google Sheet A1 range (e.g. 'Budget!B2:D5'). Requires Editor access.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "spreadsheet_id": {"type": "string", "description": "Google Sheet ID or full docs.google.com URL"},
+                "range_a1": {"type": "string", "description": "Target A1 range (e.g. 'Sheet1!A1:C3')"},
+                "values": {
+                    "type": "array",
+                    "items": {"type": "array", "items": {"type": "string"}},
+                    "description": "2D array of cell values to write",
+                },
+            },
+            "required": ["spreadsheet_id", "range_a1", "values"],
+        },
+    },
+    {
+        "name": "list_google_slides",
+        "required_scope": "kb:read",
+        "description": "List Google Slides presentations shared with the Googly workspace account or connected organizer.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Optional presentation search filter"},
+                "page_size": {"type": "integer", "default": 20, "minimum": 1, "maximum": 100},
+            },
+        },
+    },
+    {
+        "name": "read_google_presentation",
+        "required_scope": "kb:read",
+        "description": "Read a Google Slides deck (slide titles, body text, speaker notes) by ID or URL.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "presentation_id": {"type": "string", "description": "Google Slides ID or full docs.google.com URL"},
+            },
+            "required": ["presentation_id"],
+        },
+    },
+    {
+        "name": "add_google_slide",
+        "required_scope": "kb:write",
+        "description": "Append a new slide with title, body text, and optional speaker notes to an existing Google Slides deck.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "presentation_id": {"type": "string", "description": "Google Slides ID or full docs.google.com URL"},
+                "title": {"type": "string"},
+                "body": {"type": "string", "default": ""},
+                "speaker_notes": {"type": "string", "default": ""},
+            },
+            "required": ["presentation_id", "title"],
+        },
+    },
 ]
 
 TOOL_SCOPE_MAP: dict[str, str] = {t["name"]: t["required_scope"] for t in MCP_TOOL_CATALOG}
@@ -330,6 +503,17 @@ def get_mcp_tools_list_result() -> dict[str, Any]:
             for t in MCP_TOOL_CATALOG
         ]
     }
+
+
+_GOOGLE_ID_RE = re.compile(r"/d/([A-Za-z0-9_-]{10,})")
+
+
+def _extract_google_file_id(value: str, *, field_name: str = "file_id") -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        raise GooglyError(status_code=422, detail=f"'{field_name}' is required", code="INVALID_PARAMS")
+    m = _GOOGLE_ID_RE.search(raw)
+    return m.group(1) if m else raw
 
 
 async def _can_user_read_chat(db: AsyncSession, chat: Chat, user: User) -> bool:
@@ -896,6 +1080,109 @@ async def execute_mcp_tool(
                 for m in msgs
             ],
         }
+
+    # 13. Google Docs tools
+    if name == "list_google_docs":
+        q = str(args.get("query") or "").strip() or None
+        page_size = min(max(int(args.get("page_size") or 20), 1), 100)
+        items = await list_google_docs(db, user, q=q, page_size=page_size)
+        return {"total": len(items), "docs": items}
+
+    if name == "read_google_doc":
+        file_id = _extract_google_file_id(str(args.get("file_id") or ""), field_name="file_id")
+        return await read_google_doc_markdown(db, user, file_id)
+
+    if name == "append_google_doc":
+        file_id = _extract_google_file_id(str(args.get("file_id") or ""), field_name="file_id")
+        text = str(args.get("text") or "")
+        if not text:
+            raise GooglyError(status_code=422, detail="'text' is required", code="INVALID_PARAMS")
+        return await append_text_to_google_doc(db, user, file_id, text)
+
+    if name == "update_google_doc":
+        file_id = _extract_google_file_id(str(args.get("file_id") or ""), field_name="file_id")
+        return await update_google_doc(
+            db,
+            user,
+            file_id,
+            content_text=args.get("content_text"),
+            replace_text=args.get("replace_text"),
+            with_text=args.get("with_text"),
+            match_case=bool(args.get("match_case", False)),
+        )
+
+    # 14. Google Sheets tools
+    if name == "list_google_sheets":
+        q = str(args.get("query") or "").strip() or None
+        page_size = min(max(int(args.get("page_size") or 20), 1), 100)
+        items = await list_google_sheets(db, user, q=q, page_size=page_size)
+        return {"total": len(items), "sheets": items}
+
+    if name == "read_google_sheet":
+        sheet_id = _extract_google_file_id(
+            str(args.get("spreadsheet_id") or ""), field_name="spreadsheet_id"
+        )
+        range_a1 = str(args.get("range_a1") or "").strip() or None
+        return await read_google_sheet(db, user, sheet_id, range_a1=range_a1)
+
+    if name == "append_google_sheet_rows":
+        sheet_id = _extract_google_file_id(
+            str(args.get("spreadsheet_id") or ""), field_name="spreadsheet_id"
+        )
+        range_a1 = str(args.get("range_a1") or "").strip()
+        rows = args.get("rows")
+        if not range_a1 or not isinstance(rows, list):
+            raise GooglyError(
+                status_code=422,
+                detail="'range_a1' and 'rows' array are required",
+                code="INVALID_PARAMS",
+            )
+        return await append_google_sheet_rows(db, user, sheet_id, range_a1=range_a1, rows=rows)
+
+    if name == "update_google_sheet_values":
+        sheet_id = _extract_google_file_id(
+            str(args.get("spreadsheet_id") or ""), field_name="spreadsheet_id"
+        )
+        range_a1 = str(args.get("range_a1") or "").strip()
+        values = args.get("values")
+        if not range_a1 or not isinstance(values, list):
+            raise GooglyError(
+                status_code=422,
+                detail="'range_a1' and 'values' array are required",
+                code="INVALID_PARAMS",
+            )
+        return await update_google_sheet_values(
+            db, user, sheet_id, range_a1=range_a1, values=values
+        )
+
+    # 15. Google Slides tools
+    if name == "list_google_slides":
+        q = str(args.get("query") or "").strip() or None
+        page_size = min(max(int(args.get("page_size") or 20), 1), 100)
+        items = await list_google_slides(db, user, q=q, page_size=page_size)
+        return {"total": len(items), "presentations": items}
+
+    if name == "read_google_presentation":
+        pres_id = _extract_google_file_id(
+            str(args.get("presentation_id") or ""), field_name="presentation_id"
+        )
+        return await read_google_presentation(db, user, pres_id)
+
+    if name == "add_google_slide":
+        pres_id = _extract_google_file_id(
+            str(args.get("presentation_id") or ""), field_name="presentation_id"
+        )
+        title = str(args.get("title") or "").strip()
+        if not title:
+            raise GooglyError(status_code=422, detail="'title' is required", code="INVALID_PARAMS")
+        return await add_slide_to_presentation(
+            db,
+            user,
+            pres_id,
+            title=title,
+            body=str(args.get("body") or ""),
+            speaker_notes=str(args.get("speaker_notes") or ""),
+        )
 
     raise GooglyError(status_code=404, detail=f"Unknown MCP tool '{name}'", code="UNKNOWN_TOOL")
 

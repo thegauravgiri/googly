@@ -97,14 +97,28 @@ async def resolve_ai_credentials(
     )
 
 
-def create_genai_client(resolved: ResolvedAiCredentials) -> genai.Client:
+def create_genai_client(
+    resolved: ResolvedAiCredentials,
+    *,
+    timeout_ms: int = 60_000,
+    retry_attempts: int = 2,
+) -> genai.Client:
     """Construct a real google-genai Client for Gemini API or Vertex AI OAuth2."""
+    http_options = types.HttpOptions(
+        timeout=timeout_ms,
+        retry_options=types.HttpRetryOptions(
+            attempts=retry_attempts,
+            initial_delay=1.0,
+            max_delay=3.0,
+        ),
+    )
     if resolved.source == "vertex_oauth" and resolved.vertex_credentials is not None:
         return genai.Client(
             vertexai=True,
             credentials=resolved.vertex_credentials,
             project=resolved.vertex_project,
             location=resolved.vertex_location,
+            http_options=http_options,
         )
     if not resolved.api_key:
         raise GooglyError(
@@ -112,7 +126,7 @@ def create_genai_client(resolved: ResolvedAiCredentials) -> genai.Client:
             detail="No Gemini API key configured. Visit /settings?tab=ai-auth to add one.",
             code="AI_KEY_NOT_CONFIGURED",
         )
-    return genai.Client(api_key=resolved.api_key)
+    return genai.Client(api_key=resolved.api_key, http_options=http_options)
 
 
 def resolve_validated_model(requested_model: str | None, ws: WorkspaceSettings | None = None) -> str:

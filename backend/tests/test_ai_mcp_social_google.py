@@ -165,7 +165,7 @@ async def test_mcp_server_all_12_tools_rbac_and_isolation(client: AsyncClient) -
     assert info_resp.status_code == 200
     info = info_resp.json()
     assert info["name"] == "googly-workspace"
-    assert len(info["tools"]) == 13
+    assert len(info["tools"]) == 24
     expected_tools = {
         "list_spaces",
         "search_knowledge_base",
@@ -180,6 +180,17 @@ async def test_mcp_server_all_12_tools_rbac_and_isolation(client: AsyncClient) -
         "list_references",
         "list_shared_chats",
         "get_chat_transcript",
+        "list_google_docs",
+        "read_google_doc",
+        "append_google_doc",
+        "update_google_doc",
+        "list_google_sheets",
+        "read_google_sheet",
+        "append_google_sheet_rows",
+        "update_google_sheet_values",
+        "list_google_slides",
+        "read_google_presentation",
+        "add_google_slide",
     }
     assert {t["name"] for t in info["tools"]} == expected_tools
 

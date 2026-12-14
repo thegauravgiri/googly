@@ -5,7 +5,7 @@ from httpx import AsyncClient
 
 from app.config import settings
 
-EXPECTED_13_MCP_TOOLS = {
+EXPECTED_MCP_TOOLS = {
     "list_spaces",
     "search_knowledge_base",
     "get_kb_document",
@@ -19,6 +19,17 @@ EXPECTED_13_MCP_TOOLS = {
     "list_references",
     "list_shared_chats",
     "get_chat_transcript",
+    "list_google_docs",
+    "read_google_doc",
+    "append_google_doc",
+    "update_google_doc",
+    "list_google_sheets",
+    "read_google_sheet",
+    "append_google_sheet_rows",
+    "update_google_sheet_values",
+    "list_google_slides",
+    "read_google_presentation",
+    "add_google_slide",
 }
 
 
@@ -58,8 +69,8 @@ async def test_mcp_server_pat_auth_jsonrpc_tools_and_client_configs(client: Asyn
     assert info_resp.status_code == 200
     info = info_resp.json()
     assert info["name"] == "googly-workspace"
-    assert len(info["tools"]) == 13
-    assert {t["name"] for t in info["tools"]} == EXPECTED_13_MCP_TOOLS
+    assert len(info["tools"]) == 24
+    assert {t["name"] for t in info["tools"]} == EXPECTED_MCP_TOOLS
 
     # 2. Create PATs (googly_pat_...) for admin and non-admin organizer
     admin_pat_resp = await client.post(
@@ -127,8 +138,8 @@ async def test_mcp_server_pat_auth_jsonrpc_tools_and_client_configs(client: Asyn
     )
     assert list_resp.status_code == 200
     tools = list_resp.json()["result"]["tools"]
-    assert len(tools) == 13
-    assert {t["name"] for t in tools} == EXPECTED_13_MCP_TOOLS
+    assert len(tools) == 24
+    assert {t["name"] for t in tools} == EXPECTED_MCP_TOOLS
 
     async def rpc_call(hdrs: dict[str, str], name: str, arguments: dict) -> dict:
         r = await client.post(
@@ -245,3 +256,130 @@ async def test_mcp_server_pat_auth_jsonrpc_tools_and_client_configs(client: Asyn
         json={"jsonrpc": "2.0", "id": 99, "method": "tools/list"},
     )
     assert revoked_call.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_mcp_google_docs_and_sheets_write_and_scope_guard(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Antigravity/MCP can write Google Docs & Sheets (via ID or URL) and read-only PATs are blocked."""
+    import app.services.app_mcp as app_mcp_mod
+
+    admin_hdrs = await _login_admin(client)
+
+    rw_pat_resp = await client.post(
+        "/api/v1/mcp-tokens",
+        headers=admin_hdrs,
+        json={"name": "Antigravity RW", "scopes": ["kb:read", "kb:write"]},
+    )
+    assert rw_pat_resp.status_code == 201
+    rw_hdrs = {"Authorization": f"Bearer {rw_pat_resp.json()['raw_token']}"}
+
+    ro_pat_resp = await client.post(
+        "/api/v1/mcp-tokens",
+        headers=admin_hdrs,
+        json={"name": "ReadOnly Client", "scopes": ["kb:read"]},
+    )
+    assert ro_pat_resp.status_code == 201
+    ro_hdrs = {"Authorization": f"Bearer {ro_pat_resp.json()['raw_token']}"}
+
+    recorded: list[tuple] = []
+
+    async def fake_append_doc(db, user, file_id: str, text: str):
+        recorded.append(("append_doc", file_id, text))
+        return {"file_id": file_id, "appended_chars": len(text)}
+
+    async def fake_append_sheet(db, user, spreadsheet_id: str, range_a1: str, rows: list):
+        recorded.append(("append_sheet", spreadsheet_id, range_a1, rows))
+        return {"spreadsheet_id": spreadsheet_id, "updated_rows": len(rows)}
+
+    monkeypatch.setattr(app_mcp_mod, "append_text_to_google_doc", fake_append_doc)
+    monkeypatch.setattr(app_mcp_mod, "append_google_sheet_rows", fake_append_sheet)
+
+    # 1. Append to Google Doc via full URL
+    doc_resp = await client.post(
+        "/mcp",
+        headers=rw_hdrs,
+        json={
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "append_google_doc",
+                "arguments": {
+                    "file_id": "https://docs.google.com/document/d/1ld1Qx0g7f9TWyWHLWOVJExZ-hZsYjv_6np__WAx6pAM/edit?tab=t.0",
+                    "text": "Added via Antigravity MCP",
+                },
+            },
+        },
+    )
+    assert doc_resp.status_code == 200
+    assert doc_resp.json()["result"]["isError"] is False
+    assert recorded[0] == (
+        "append_doc",
+        "1ld1Qx0g7f9TWyWHLWOVJExZ-hZsYjv_6np__WAx6pAM",
+        "Added via Antigravity MCP",
+    )
+
+    # 2. Append rows to Google Sheet via ID
+    sheet_resp = await client.post(
+        "/mcp",
+        headers=rw_hdrs,
+        json={
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "append_google_sheet_rows",
+                "arguments": {
+                    "spreadsheet_id": "sheet-abc-12345",
+                    "range_a1": "Speakers!A:C",
+                    "rows": [["Sita", "Gemini", "Confirmed"]],
+                },
+            },
+        },
+    )
+    assert sheet_resp.status_code == 200
+    assert sheet_resp.json()["result"]["isError"] is False
+    assert recorded[1] == (
+        "append_sheet",
+        "sheet-abc-12345",
+        "Speakers!A:C",
+        [["Sita", "Gemini", "Confirmed"]],
+    )
+
+    # 3. Read-only PAT cannot invoke write tools on Google Docs or Sheets
+    denied_doc = await client.post(
+        "/mcp",
+        headers=ro_hdrs,
+        json={
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "append_google_doc",
+                "arguments": {"file_id": "doc-1234567890", "text": "Blocked"},
+            },
+        },
+    )
+    assert denied_doc.status_code == 200
+    assert denied_doc.json()["result"]["isError"] is True
+    assert "scope" in denied_doc.json()["result"]["structuredContent"]["error"].lower()
+
+    denied_sheet = await client.post(
+        "/mcp",
+        headers=ro_hdrs,
+        json={
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "update_google_sheet_values",
+                "arguments": {"spreadsheet_id": "sheet-1234567890", "range_a1": "A1", "values": [["x"]]},
+            },
+        },
+    )
+    assert denied_sheet.status_code == 200
+    assert denied_sheet.json()["result"]["isError"] is True
+    assert "scope" in denied_sheet.json()["result"]["structuredContent"]["error"].lower()
