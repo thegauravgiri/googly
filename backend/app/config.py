@@ -86,7 +86,7 @@ class Settings(BaseSettings):
         alias="GOOGLY_ADMIN_PASSWORD",
     )
     googly_admin_name: str = Field(
-        default="Badal Raut",
+        default="GDG Kathmandu",
         alias="GOOGLY_ADMIN_NAME",
     )
 

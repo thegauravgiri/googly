@@ -39,7 +39,12 @@ def _verify_firebase_token(token: str) -> dict:
     from google.auth.transport import requests as g_requests
     from google.oauth2 import id_token as g_id_token
 
-    project_id = os.getenv("FIREBASE_PROJECT_ID", "aitihasik-katha")
+    project_id = (
+        os.getenv("FIREBASE_PROJECT_ID")
+        or os.getenv("FIRESTORE_PROJECT_ID")
+        or os.getenv("GOOGLE_CLOUD_PROJECT")
+        or ""
+    )
     return g_id_token.verify_firebase_token(
         token, g_requests.Request(), audience=project_id
     )

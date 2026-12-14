@@ -16,6 +16,7 @@ from app.schemas import (
     serialize_memory,
 )
 from app.security import GooglyError
+from app.services.memory_service import ensure_memory_embedding, search_memories
 from app.services.spaces_service import (
     build_space_column_condition,
     resolve_event_space_id,
@@ -68,22 +69,30 @@ async def list_memories(
             )
         )
 
-    if category:
-        stmt = stmt.where(Memory.category == category)
-    if pinned_only:
-        stmt = stmt.where(Memory.pinned.is_(True))
+    if q and q.strip():
+        hits = await search_memories(
+            db,
+            user=current_user,
+            query=q.strip(),
+            scope=scope,
+            category=category,
+            space_id=space_id,
+            include_chapter=include_chapter,
+            pinned_only=pinned_only,
+            limit=None,
+            min_score=0.10,
+            touch_access=False,
+        )
+        memories = [h.memory for h in hits]
+    else:
+        if category:
+            stmt = stmt.where(Memory.category == category)
+        if pinned_only:
+            stmt = stmt.where(Memory.pinned.is_(True))
 
-    stmt = stmt.order_by(Memory.pinned.desc(), Memory.updated_at.desc())
-    res = await db.execute(stmt)
-    memories = list(res.scalars().all())
-
-    if q:
-        q_l = q.strip().lower()
-        memories = [
-            m
-            for m in memories
-            if q_l in m.content.lower() or q_l in m.category.lower()
-        ]
+        stmt = stmt.order_by(Memory.pinned.desc(), Memory.updated_at.desc())
+        res = await db.execute(stmt)
+        memories = list(res.scalars().all())
 
     items = [serialize_memory(m) for m in memories]
     return MemoryListOut(items=items, total=len(items))
@@ -125,6 +134,10 @@ async def create_memory(
     db.add(mem)
     await db.commit()
     await db.refresh(mem)
+    try:
+        await ensure_memory_embedding(db, mem, user=current_user, commit=True)
+    except Exception:
+        pass
     return serialize_memory(mem)
 
 
@@ -170,6 +183,10 @@ async def update_memory(
 
     await db.commit()
     await db.refresh(mem)
+    try:
+        await ensure_memory_embedding(db, mem, user=current_user, force=True, commit=True)
+    except Exception:
+        pass
     return serialize_memory(mem)
 
 

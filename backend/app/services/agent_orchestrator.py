@@ -66,6 +66,14 @@ from app.services.kb_service import (
     slugify,
     update_kb_document,
 )
+from app.services.memory_service import (
+    delete_memory_record,
+    is_conversational_message,
+    search_memories,
+    select_memories_for_context,
+    update_memory_record,
+    upsert_memory,
+)
 from app.services.spaces_service import get_active_space_ids
 
 MAX_TOOL_ROUNDS = 8
@@ -147,44 +155,51 @@ def _infer_chat_title(user_prompt: str) -> str:
     return cleaned[:65].rstrip() + "..."
 
 
-def _builtin_function_declarations(google_connected: bool) -> list[types.FunctionDeclaration]:
-    decls: list[types.FunctionDeclaration] = [
-        types.FunctionDeclaration(
-            name="search_knowledge_base",
-            description=(
-                "Search GDG Kathmandu / DevFest Nepal 2026 Knowledge Base documents "
-                "using Hybrid BM25 + Gemini Embeddings + evidence priority ranking."
-            ),
-            parameters_json_schema={
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "description": "Search query keywords or phrase"},
-                    "category": {"type": "string", "description": "Optional KB category filter"},
-                    "evidence_tag": {
-                        "type": "string",
-                        "enum": ["published", "organizer_provided", "draft"],
-                        "description": "Optional evidence tag filter",
+def _builtin_function_declarations(
+    google_connected: bool,
+    *,
+    use_kb_grounding: bool = True,
+) -> list[types.FunctionDeclaration]:
+    decls: list[types.FunctionDeclaration] = []
+    if use_kb_grounding:
+        decls.extend(
+            [
+                types.FunctionDeclaration(
+                    name="search_knowledge_base",
+                    description=(
+                        "Search published Knowledge Base documents using Hybrid BM25 + Gemini Embeddings. "
+                        "ONLY call this when the conversation needs workspace, chapter, or event-specific "
+                        "knowledge (schedules, venues, speakers, policies, deliverables). Do NOT call for "
+                        "greetings, small talk, or general questions."
+                    ),
+                    parameters_json_schema={
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string", "description": "Search query keywords or phrase"},
+                            "include_pending": {
+                                "type": "boolean",
+                                "description": "Include pending/draft proposals (default false)",
+                            },
+                            "limit": {"type": "integer", "description": "Max hits (1-15, default 6)"},
+                        },
+                        "required": ["query"],
                     },
-                    "include_pending": {
-                        "type": "boolean",
-                        "description": "Include pending_review proposals (default false)",
+                ),
+                types.FunctionDeclaration(
+                    name="get_kb_document",
+                    description="Read the full Markdown content of a Knowledge Base document by UUID or slug.",
+                    parameters_json_schema={
+                        "type": "object",
+                        "properties": {
+                            "id_or_slug": {"type": "string", "description": "Document UUID or slug"},
+                        },
+                        "required": ["id_or_slug"],
                     },
-                    "limit": {"type": "integer", "description": "Max hits (1-15, default 6)"},
-                },
-                "required": ["query"],
-            },
-        ),
-        types.FunctionDeclaration(
-            name="get_kb_document",
-            description="Read the full Markdown content of a Knowledge Base document by UUID or slug.",
-            parameters_json_schema={
-                "type": "object",
-                "properties": {
-                    "id_or_slug": {"type": "string", "description": "Document UUID or slug"},
-                },
-                "required": ["id_or_slug"],
-            },
-        ),
+                ),
+            ]
+        )
+    decls.extend(
+        [
         types.FunctionDeclaration(
             name="propose_kb_update",
             description=(
@@ -210,7 +225,10 @@ def _builtin_function_declarations(google_connected: bool) -> list[types.Functio
         ),
         types.FunctionDeclaration(
             name="save_user_memory",
-            description="Save a personal memory or preference scoped privately to the current organizer.",
+            description=(
+                "Save or update a durable personal memory or preference scoped privately to the current organizer. "
+                "Automatically deduplicates similar memories; never save secrets or raw API keys."
+            ),
             parameters_json_schema={
                 "type": "object",
                 "properties": {
@@ -223,7 +241,10 @@ def _builtin_function_declarations(google_connected: bool) -> list[types.Functio
         ),
         types.FunctionDeclaration(
             name="save_global_memory",
-            description="Save a shared workspace-wide global memory or decision (requires admin role).",
+            description=(
+                "Save or update a shared workspace-wide global memory or decision (requires admin role). "
+                "Automatically deduplicates similar memories; never save secrets or raw API keys."
+            ),
             parameters_json_schema={
                 "type": "object",
                 "properties": {
@@ -235,6 +256,48 @@ def _builtin_function_declarations(google_connected: bool) -> list[types.Functio
                     "pinned": {"type": "boolean", "description": "Pin globally for all organizers"},
                 },
                 "required": ["content"],
+            },
+        ),
+        types.FunctionDeclaration(
+            name="search_memories",
+            description="Recall relevant personal or workspace memories using hybrid semantic + keyword search.",
+            parameters_json_schema={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Topic or phrase to recall from memory"},
+                    "scope": {
+                        "type": "string",
+                        "enum": ["all", "user", "global"],
+                        "description": "Optional scope filter (default all)",
+                    },
+                    "limit": {"type": "integer", "description": "Max memories to return (1-15, default 6)"},
+                },
+                "required": ["query"],
+            },
+        ),
+        types.FunctionDeclaration(
+            name="update_memory",
+            description="Update an existing memory in place by ID when a preference, fact, or decision changes.",
+            parameters_json_schema={
+                "type": "object",
+                "properties": {
+                    "memory_id": {"type": "string", "description": "Memory UUID from context or search_memories"},
+                    "content": {"type": "string", "description": "Updated memory statement"},
+                    "category": {"type": "string", "description": "Optional updated category"},
+                    "pinned": {"type": "boolean", "description": "Optional updated pin state"},
+                },
+                "required": ["memory_id", "content"],
+            },
+        ),
+        types.FunctionDeclaration(
+            name="delete_memory",
+            description="Forget/delete an outdated, incorrect, or contradicted memory by its ID.",
+            parameters_json_schema={
+                "type": "object",
+                "properties": {
+                    "memory_id": {"type": "string", "description": "Memory UUID to remove"},
+                },
+                "required": ["memory_id"],
             },
         ),
         types.FunctionDeclaration(
@@ -373,6 +436,7 @@ def _builtin_function_declarations(google_connected: bool) -> list[types.Functio
             },
         ),
     ]
+    )
 
     if google_connected:
         decls.extend(
@@ -628,6 +692,41 @@ def _builtin_function_declarations(google_connected: bool) -> list[types.Functio
     return decls
 
 
+def _record_kb_citation(
+    turn_side_effects: dict[str, list[Any]] | None,
+    doc: KbDocument,
+    *,
+    score: float = 1.0,
+    excerpt: str | None = None,
+) -> int:
+    """Append a retrieved KB document to turn_side_effects['citations'] if unseen and return 1-based index."""
+    if turn_side_effects is None:
+        return 1
+    cits = turn_side_effects.setdefault("citations", [])
+    for idx, existing in enumerate(cits, start=1):
+        if existing.get("doc_id") == doc.id:
+            return idx
+    cits.append(
+        {
+            "doc_id": doc.id,
+            "slug": doc.slug,
+            "title": doc.title,
+            "evidence_tag": doc.evidence_tag,
+            "excerpt": (excerpt if excerpt is not None else doc.content_md[:320]).strip(),
+            "score": round(float(score), 4),
+        }
+    )
+    return len(cits)
+
+
+def _emit_citations_sse(turn_side_effects: dict[str, list[Any]] | None) -> None:
+    if turn_side_effects is None:
+        return
+    cits = turn_side_effects.get("citations") or []
+    if cits:
+        turn_side_effects.setdefault("sse_events", []).append(("citations", {"citations": list(cits)}))
+
+
 async def _execute_builtin_tool(
     db: AsyncSession,
     user: User,
@@ -653,35 +752,43 @@ async def _execute_builtin_tool(
             limit=limit,
             user=user,
         )
-        return {
-            "total": len(hits),
-            "hits": [
+        formatted_hits: list[dict[str, Any]] = []
+        for h in hits:
+            cit_idx = _record_kb_citation(
+                turn_side_effects, h.document, score=h.score, excerpt=h.excerpt
+            )
+            formatted_hits.append(
                 {
+                    "citation_key": f"[KB-{cit_idx}]",
                     "id": h.document.id,
                     "slug": h.document.slug,
                     "title": h.document.title,
-                    "category": h.document.category,
-                    "evidence_tag": h.document.evidence_tag,
                     "status": h.document.status,
                     "event_space_id": h.document.event_space_id,
                     "excerpt": h.excerpt,
+                    "content_preview": h.document.content_md[:1800].strip(),
                     "score": h.score,
                     "tags": h.document.tags,
                 }
-                for h in hits
-            ],
+            )
+        if formatted_hits:
+            _emit_citations_sse(turn_side_effects)
+        return {
+            "total": len(formatted_hits),
+            "hits": formatted_hits,
         }
 
     if tool_name == "get_kb_document":
         doc = await get_kb_doc_by_id_or_slug(db, str(args.get("id_or_slug") or ""))
         if doc is None:
             return {"error": f"KB document '{args.get('id_or_slug')}' not found"}
+        cit_idx = _record_kb_citation(turn_side_effects, doc, score=10.0)
+        _emit_citations_sse(turn_side_effects)
         return {
+            "citation_key": f"[KB-{cit_idx}]",
             "id": doc.id,
             "slug": doc.slug,
             "title": doc.title,
-            "category": doc.category,
-            "evidence_tag": doc.evidence_tag,
             "status": doc.status,
             "content_md": doc.content_md,
             "tags": doc.tags,
@@ -736,30 +843,22 @@ async def _execute_builtin_tool(
 
     if tool_name in {"save_user_memory", "save_global_memory", "save_memory"}:
         scope = "global" if tool_name == "save_global_memory" else str(args.get("scope") or "user")
-        if scope == "global" and not user.is_admin:
-            return {
-                "error": "Admin privileges are required to save global workspace memories. Use save_user_memory for personal memories."
-            }
-        content = str(args.get("content") or "").strip()
-        if not content:
-            return {"error": "Memory content cannot be empty"}
-        now = utcnow()
-        mem = Memory(
-            scope=scope,
-            owner_id=user.id,
-            category=str(args.get("category") or ("guardrail" if scope == "global" else "preference")),
-            content=content,
-            source_chat_id=chat.id,
-            event_space_id=chat.event_space_id,
-            pinned=bool(args.get("pinned", False)),
-            created_at=now,
-            updated_at=now,
-        )
-        db.add(mem)
-        await db.commit()
-        await db.refresh(mem)
+        try:
+            mem, action = await upsert_memory(
+                db,
+                user=user,
+                content=str(args.get("content") or ""),
+                scope=scope,
+                category=args.get("category"),
+                pinned=bool(args.get("pinned", False)),
+                source_chat_id=chat.id,
+                event_space_id=chat.event_space_id,
+            )
+        except GooglyError as exc:
+            return {"error": exc.detail, "code": exc.code}
         return {
             "saved": True,
+            "action": action,
             "id": mem.id,
             "scope": mem.scope,
             "category": mem.category,
@@ -767,6 +866,69 @@ async def _execute_builtin_tool(
             "pinned": mem.pinned,
             "content": mem.content,
         }
+
+    if tool_name == "search_memories":
+        query = str(args.get("query") or "")
+        scope = str(args.get("scope") or "all")
+        limit = min(max(int(args.get("limit") or 6), 1), 15)
+        hits = await search_memories(
+            db,
+            user=user,
+            query=query,
+            scope=scope,
+            space_id=chat.event_space_id,
+            include_chapter=True,
+            exclude_archived_spaces=(chat.event_space_id is None),
+            include_pinned=True,
+            limit=limit,
+            min_score=0.12,
+            touch_access=True,
+        )
+        return {
+            "total": len(hits),
+            "memories": [
+                {
+                    "id": h.memory.id,
+                    "scope": h.memory.scope,
+                    "category": h.memory.category,
+                    "pinned": h.memory.pinned,
+                    "content": h.memory.content,
+                    "score": h.score,
+                }
+                for h in hits
+            ],
+        }
+
+    if tool_name == "update_memory":
+        try:
+            mem = await update_memory_record(
+                db,
+                user=user,
+                memory_id=str(args.get("memory_id") or "").strip(),
+                content=args.get("content"),
+                category=args.get("category"),
+                pinned=args.get("pinned"),
+            )
+        except GooglyError as exc:
+            return {"error": exc.detail, "code": exc.code}
+        return {
+            "updated": True,
+            "id": mem.id,
+            "scope": mem.scope,
+            "category": mem.category,
+            "pinned": mem.pinned,
+            "content": mem.content,
+        }
+
+    if tool_name == "delete_memory":
+        try:
+            return await delete_memory_record(
+                db,
+                user=user,
+                memory_id=str(args.get("memory_id") or "").strip(),
+            )
+        except GooglyError as exc:
+            return {"error": exc.detail, "code": exc.code}
 
     if tool_name == "add_reference":
         title = str(args.get("title") or "").strip()
@@ -1236,6 +1398,7 @@ async def assemble_context(
     active_skill_ids: list[str],
     use_kb_grounding: bool = True,
     referenced_doc_ids: list[str] | None = None,
+    eager_kb_retrieval: bool = True,
 ) -> tuple[str, list[dict[str, Any]]]:
     """Deterministic System Prompt Assembly (ARCHITECTURE.md §7.1) with strict Event Space isolation."""
     sections: list[str] = []
@@ -1267,9 +1430,8 @@ async def assemble_context(
     sections.append(
         f"{identity_intro}\n"
         "STRICT OPERATING RULES:\n"
-        "- Follow Evidence Priority strictly: `published` > `organizer_provided` > `draft`.\n"
-        "- NEVER present `draft` facts as confirmed public truth; always mark unconfirmed or draft details with `[PENDING CONFIRMATION]`.\n"
-        "- Cite retrieved Knowledge Base sources inline using `[KB-1]`, `[KB-2]`, etc.\n"
+        "- Knowledge retrieved from the Knowledge Base comes from published documents. Only search the Knowledge Base (`search_knowledge_base` / `get_kb_document`) when the conversation actually needs workspace, event, or chapter knowledge — NEVER for simple greetings (`hi`, `hello`, `thanks`) or general questions.\n"
+        "- Cite retrieved Knowledge Base sources inline using `[KB-1]`, `[KB-2]`, etc., only when you actually retrieved or referenced them.\n"
         "- Never recommend `gemini-2.5-*` models under Dec 1, 2026 policy; always use `gemini-4-*` or `gemini-3.8-flash`.\n"
         "- Format all event times in NPT (UTC+05:45) unless explicitly requested otherwise.\n"
         "- Be concise, accurate, action-oriented, and helpful to community organizers."
@@ -1329,61 +1491,43 @@ async def assemble_context(
             "proactively use these tools and include the resulting `web_view_link` in your response."
         )
 
-    # 3. Global Guardrails & Personal Memories (strictly event-isolated for global memories)
-    if chat.event_space_id is not None:
-        global_mem_cond = and_(
-            Memory.scope == "global",
-            or_(
-                Memory.event_space_id == chat.event_space_id,
-                Memory.event_space_id.is_(None),
-            ),
-        )
-    else:
-        if active_space_ids:
-            global_mem_cond = and_(
-                Memory.scope == "global",
-                or_(
-                    Memory.event_space_id.is_(None),
-                    Memory.event_space_id.in_(active_space_ids),
-                ),
-            )
-        else:
-            global_mem_cond = and_(
-                Memory.scope == "global",
-                Memory.event_space_id.is_(None),
-            )
-
-    mem_res = await db.execute(
-        select(Memory)
-        .where(
-            or_(
-                global_mem_cond,
-                and_(Memory.scope == "user", Memory.owner_id == user.id),
-            )
-        )
-        .order_by(Memory.pinned.desc(), Memory.updated_at.desc())
+    # 3. 4-Tier Memory System: Tier 1 (Core/Pinned) + Tier 2 (Relevant Semantic Recall)
+    global_pinned, user_pinned, relevant_memories = await select_memories_for_context(
+        db,
+        user=user,
+        chat=chat,
+        user_prompt=user_prompt,
+        active_space_ids=active_space_ids,
     )
-    all_memories = list(mem_res.scalars().all())
-    global_pinned = [m for m in all_memories if m.scope == "global" and m.pinned]
-    global_other = [m for m in all_memories if m.scope == "global" and not m.pinned][:8]
-    user_pinned = [m for m in all_memories if m.scope == "user" and m.pinned]
-    user_other = [m for m in all_memories if m.scope == "user" and not m.pinned][:8]
 
-    if global_pinned or global_other:
-        lines = ["## Non-Negotiable Global Memories & Workspace Decisions"]
+    if global_pinned:
+        lines = ["## Pinned Workspace Guardrails & Decisions"]
         for m in global_pinned:
-            lines.append(f"- [{m.category.upper()} · PINNED] {m.content}")
-        for m in global_other:
-            lines.append(f"- [{m.category}] {m.content}")
+            lines.append(f"- [id:{m.id}] [{m.category.upper()} · PINNED] {m.content}")
         sections.append("\n".join(lines))
 
-    if user_pinned or user_other:
-        lines = ["## Organizer Personal Memories & Preferences"]
+    if user_pinned:
+        lines = ["## Pinned Personal Preferences"]
         for m in user_pinned:
-            lines.append(f"- [{m.category} · PINNED] {m.content}")
-        for m in user_other:
-            lines.append(f"- [{m.category}] {m.content}")
+            lines.append(f"- [id:{m.id}] [{m.category} · PINNED] {m.content}")
         sections.append("\n".join(lines))
+
+    if relevant_memories:
+        lines = ["## Relevant Recalled Memories (For Current Topic)"]
+        for m in relevant_memories:
+            lines.append(f"- [id:{m.id}] [{m.scope}/{m.category}] {m.content}")
+        sections.append("\n".join(lines))
+
+    sections.append(
+        "## Memory Management Policy\n"
+        "- Proactively save durable user preferences, workflow habits, and confirmed event decisions via `save_user_memory` (or `save_global_memory` for workspace-wide rules if admin).\n"
+        "- When a user corrects or updates something already remembered (see IDs above), call `update_memory` or `delete_memory` rather than creating duplicate memories.\n"
+        "- Use `search_memories` when you need to recall older unpinned memories not shown above.\n"
+        "- Never save transient single-turn requests or raw secrets/API keys."
+    )
+
+    if chat.summary_md and chat.summary_md.strip():
+        sections.append(f"## Earlier Conversation Summary\n{chat.summary_md.strip()}")
 
     # 4. Active Skills (full SKILL.md Markdown, strictly isolated to active space + Chapter-wide)
     if active_skill_ids:
@@ -1452,22 +1596,54 @@ async def assemble_context(
                     selected_docs.append((doc, 10.0, doc.content_md[:320].strip()))
 
         if use_kb_grounding:
-            await refresh_linked_docs(db, user)
-            hits, _ = await search_kb_documents(
-                db,
-                q=user_prompt,
-                status=None,
-                space_id=chat.event_space_id,
-                include_chapter=True,
-                exclude_archived_spaces=(chat.event_space_id is None),
-                include_pending=False,
-                limit=5,
-                user=user,
-            )
-            for h in hits:
-                if h.document.id not in seen_ids and len(selected_docs) < 6:
-                    seen_ids.add(h.document.id)
-                    selected_docs.append((h.document, h.score, h.excerpt))
+            if eager_kb_retrieval:
+                if not is_conversational_message(user_prompt):
+                    await refresh_linked_docs(db, user)
+                    hits, _ = await search_kb_documents(
+                        db,
+                        q=user_prompt,
+                        status=None,
+                        space_id=chat.event_space_id,
+                        include_chapter=True,
+                        exclude_archived_spaces=(chat.event_space_id is None),
+                        include_pending=False,
+                        limit=5,
+                        user=user,
+                    )
+                    for h in hits:
+                        if h.document.id not in seen_ids and len(selected_docs) < 6:
+                            seen_ids.add(h.document.id)
+                            selected_docs.append((h.document, h.score, h.excerpt))
+            else:
+                idx_stmt = select(KbDocument.slug, KbDocument.title).where(
+                    KbDocument.status == "published"
+                )
+                if chat.event_space_id is not None:
+                    idx_stmt = idx_stmt.where(
+                        or_(
+                            KbDocument.event_space_id == chat.event_space_id,
+                            KbDocument.event_space_id.is_(None),
+                        )
+                    )
+                elif active_space_ids:
+                    idx_stmt = idx_stmt.where(
+                        or_(
+                            KbDocument.event_space_id.is_(None),
+                            KbDocument.event_space_id.in_(active_space_ids),
+                        )
+                    )
+                else:
+                    idx_stmt = idx_stmt.where(KbDocument.event_space_id.is_(None))
+                idx_rows = (
+                    await db.execute(idx_stmt.order_by(KbDocument.updated_at.desc()).limit(20))
+                ).all()
+                if idx_rows:
+                    idx_lines = [
+                        "## Available Knowledge Base Index (Use `search_knowledge_base` or `get_kb_document` Only When Needed)"
+                    ]
+                    for slug_val, title_val in idx_rows:
+                        idx_lines.append(f"- {title_val} (`{slug_val}`)")
+                    sections.append("\n".join(idx_lines))
 
         if selected_docs:
             kb_blocks = [
@@ -1544,6 +1720,70 @@ async def assemble_context(
         )
 
     return "\n\n---\n\n".join(sections), citations
+
+
+async def _compact_chat_history_if_needed(
+    db: AsyncSession,
+    *,
+    chat: Chat,
+    resolved_creds: Any,
+    ws: Any,
+) -> None:
+    """Tier 4 rolling summary: compact overflowed messages beyond MAX_HISTORY_MESSAGES."""
+    try:
+        res = await db.execute(
+            select(Message)
+            .where(Message.chat_id == chat.id)
+            .order_by(Message.created_at.asc())
+        )
+        all_msgs = list(res.scalars().all())
+        overflow_end = len(all_msgs) - MAX_HISTORY_MESSAGES
+        if overflow_end <= 0 or overflow_end < int(chat.summary_message_count or 0) + 6:
+            return
+        start_idx = max(0, int(chat.summary_message_count or 0))
+        chunk = all_msgs[start_idx:overflow_end]
+        if not chunk:
+            return
+
+        transcript_lines = []
+        for m in chunk:
+            speaker = "Assistant" if m.role == "assistant" else "Organizer"
+            body = (m.content or "").strip()
+            if body:
+                transcript_lines.append(f"{speaker}: {body[:600]}")
+        if not transcript_lines:
+            return
+
+        prev_summary = (chat.summary_md or "").strip()
+        summary_prompt = (
+            "Update this concise conversation memory summary (<= 220 words) with key decisions, "
+            "entities, open tasks, and stated preferences. Preserve still-relevant facts.\n\n"
+            + (f"Existing summary:\n{prev_summary}\n\n" if prev_summary else "")
+            + "New messages to fold in:\n"
+            + "\n".join(transcript_lines)
+        )
+        compact_model = resolve_validated_model("gemini-3.8-flash", ws)
+        client = create_genai_client(resolved_creds)
+        try:
+            resp = await client.aio.models.generate_content(
+                model=compact_model,
+                contents=summary_prompt,
+                config=types.GenerateContentConfig(temperature=0.2),
+            )
+            new_summary = (getattr(resp, "text", None) or "").strip()
+        finally:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+        if new_summary:
+            chat.summary_md = new_summary[:2400]
+            chat.summary_message_count = overflow_end
+            await db.commit()
+            await db.refresh(chat)
+    except Exception:
+        pass
 
 
 async def stream_chat_turn(
@@ -1646,12 +1886,13 @@ async def stream_chat_turn(
         )
         return
 
-    # 3. Context Assembly (KB RAG + Skills + Memories)
-    if use_kb_grounding:
-        yield format_sse_event(
-            "status",
-            {"stage": "retrieving_kb", "label": "Searching Knowledge Base & Memories..."},
-        )
+    # 3. Tier 4 Rolling Compaction + On-Demand Context Assembly
+    await _compact_chat_history_if_needed(
+        db,
+        chat=chat,
+        resolved_creds=resolved_creds,
+        ws=ws,
+    )
     if effective_skills:
         yield format_sse_event(
             "status",
@@ -1666,6 +1907,7 @@ async def stream_chat_turn(
         active_skill_ids=effective_skills,
         use_kb_grounding=use_kb_grounding,
         referenced_doc_ids=referenced_doc_ids or [],
+        eager_kb_retrieval=False,
     )
 
     if citations:
@@ -1673,8 +1915,13 @@ async def stream_chat_turn(
 
     # 4. Prepare Built-in + Google Docs + External MCP FunctionDeclarations
     oauth = user.get_google_oauth_payload() or {}
-    google_connected = bool(user.google_oauth_tokens_enc and oauth.get("access_token"))
-    declarations = _builtin_function_declarations(google_connected=google_connected)
+    google_connected = bool(user.google_oauth_tokens_enc and oauth.get("access_token")) or bool(
+        os.getenv("GOOGLE_WORKSPACE_SA")
+    )
+    declarations = _builtin_function_declarations(
+        google_connected=google_connected,
+        use_kb_grounding=use_kb_grounding,
+    )
     used_tool_names = {d.name for d in declarations if d.name}
 
     mcp_dispatch_map: dict[str, tuple[McpServer, str]] = {}
@@ -1765,6 +2012,7 @@ async def stream_chat_turn(
         "sse_events": [],
         "artifacts": [],
         "artifact_ids": [],
+        "citations": list(citations),
     }
 
     try:
@@ -1951,7 +2199,7 @@ async def stream_chat_turn(
         created_at=done_ts,
     )
     assistant_msg.tool_calls = recorded_tool_calls
-    assistant_msg.citations = citations
+    assistant_msg.citations = turn_side_effects.get("citations") or citations
     assistant_msg.artifacts = created_artifacts
     db.add(assistant_msg)
     await db.flush()

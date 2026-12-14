@@ -48,6 +48,7 @@ export interface SidebarProps {
   pendingKbCount: number;
   personalChats: ChatOut[];
   sharedChats: ChatOut[];
+  streamingChatIds?: Set<string>;
   onToggleCollapse: () => void;
   onCloseMobile: () => void;
   onOpenPalette: () => void;
@@ -65,6 +66,7 @@ export function Sidebar({
   pendingKbCount,
   personalChats,
   sharedChats,
+  streamingChatIds,
   onToggleCollapse,
   onCloseMobile,
   onOpenPalette,
@@ -546,13 +548,15 @@ export function Sidebar({
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = item.match(pathname);
+            const hasCollapsedStream =
+              isCollapsed && item.id === "chat" && (streamingChatIds?.size || 0) > 0;
             return (
               <Link
                 key={item.id}
                 href={item.href}
                 title={isCollapsed ? item.label : undefined}
                 className={cn(
-                  "group flex items-center gap-2.5 rounded-[7px] text-[13px] transition-colors",
+                  "group relative flex items-center gap-2.5 rounded-[7px] text-[13px] transition-colors",
                   isCollapsed
                     ? "h-8 w-8 mx-auto justify-center"
                     : "h-8 px-2.5",
@@ -569,6 +573,16 @@ export function Sidebar({
                       : "text-[var(--ink-muted)] group-hover:text-[var(--ink-secondary)]"
                   )}
                 />
+                {hasCollapsedStream && (
+                  <span
+                    className="absolute top-1.5 right-1.5 flex h-2 w-2"
+                    title="Generating response..."
+                    aria-label="Generating response"
+                  >
+                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[var(--accent)] opacity-60" />
+                    <span className="relative inline-flex h-2 w-2 rounded-full bg-[var(--accent)] shadow-[0_0_6px_var(--accent)]" />
+                  </span>
+                )}
                 {!isCollapsed && (
                   <>
                     <span className="flex-1 truncate">{item.label}</span>
@@ -593,6 +607,7 @@ export function Sidebar({
             </div>
             {personalChats.map((chat) => {
               const active = pathname === `/chat/${chat.id}`;
+              const isChatStreaming = Boolean(streamingChatIds?.has(chat.id));
               return (
                 <Link
                   key={chat.id}
@@ -605,6 +620,16 @@ export function Sidebar({
                   )}
                 >
                   <span className="flex-1 truncate">{chat.title}</span>
+                  {isChatStreaming && (
+                    <span
+                      className="relative flex h-2 w-2 shrink-0"
+                      title="Generating response..."
+                      aria-label="Generating response"
+                    >
+                      <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[var(--accent)] opacity-60" />
+                      <span className="relative inline-flex h-2 w-2 rounded-full bg-[var(--accent)] shadow-[0_0_6px_var(--accent)]" />
+                    </span>
+                  )}
                   <button
                     type="button"
                     onClick={(e) => onDeleteChat(e, chat.id, chat.title)}
@@ -628,6 +653,7 @@ export function Sidebar({
             </div>
             {sharedChats.map((chat) => {
               const active = pathname === `/chat/${chat.id}`;
+              const isChatStreaming = Boolean(streamingChatIds?.has(chat.id));
               return (
                 <Link
                   key={chat.id}
@@ -640,6 +666,16 @@ export function Sidebar({
                   )}
                 >
                   <span className="flex-1 truncate">{chat.title}</span>
+                  {isChatStreaming && (
+                    <span
+                      className="relative flex h-2 w-2 shrink-0"
+                      title="Generating response..."
+                      aria-label="Generating response"
+                    >
+                      <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[var(--accent)] opacity-60" />
+                      <span className="relative inline-flex h-2 w-2 rounded-full bg-[var(--accent)] shadow-[0_0_6px_var(--accent)]" />
+                    </span>
+                  )}
                   {(chat.collaborator_count ?? 0) > 0 && (
                     <span className="text-[11.5px] tabular-nums text-[var(--ink-muted)]">
                       {chat.collaborator_count}

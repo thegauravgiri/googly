@@ -1738,7 +1738,8 @@ export function KnowledgeBaseWorkspace({
               )}
             </div>
             <p className="text-[11.5px] text-[var(--ink-muted)]">
-              Only files shared with googly-workspace@aitihasik-katha.iam.gserviceaccount.com
+              Only files shared with{" "}
+              {googleStatus?.google_email || "the Googly workspace service account"}{" "}
               appear here. Paste a link to import any shared file directly.
             </p>
           </div>

@@ -13,6 +13,7 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { Menu, Search } from "lucide-react";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { useChatStreams } from "@/lib/chat-streams";
 import { useSpace } from "@/lib/space";
 import { useTheme } from "@/lib/theme";
 import type { ChatOut, WorkspaceSettingsOut } from "@/lib/types";
@@ -46,6 +47,7 @@ export function useWorkspaceShell(): WorkspaceShellContextValue {
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const { user, logout } = useAuth();
+  const { activeChatIds, stopStream, completionSeq } = useChatStreams();
   const { activeSpaceId } = useSpace();
   const { theme, toggleTheme } = useTheme();
   const toast = useToast();
@@ -104,6 +106,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   }, [refreshChats, refreshWorkspaceMeta]);
 
   useEffect(() => {
+    if (completionSeq > 0) {
+      void refreshChats();
+    }
+  }, [completionSeq, refreshChats]);
+
+  useEffect(() => {
     setMobileOpen(false);
   }, [pathname, activeTab]);
 
@@ -154,6 +162,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     e.preventDefault();
     e.stopPropagation();
     try {
+      stopStream(chatId);
       await api.chats.delete(chatId);
       setChats((prev) => prev.filter((c) => c.id !== chatId));
       toast.success("Chat deleted", title);
@@ -204,6 +213,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             pendingKbCount={pendingKbCount}
             personalChats={personalChats}
             sharedChats={sharedChats}
+            streamingChatIds={activeChatIds}
             onToggleCollapse={() => setCollapsed((prev) => !prev)}
             onCloseMobile={() => setMobileOpen(false)}
             onOpenPalette={() => setPaletteOpen(true)}
@@ -230,6 +240,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 pendingKbCount={pendingKbCount}
                 personalChats={personalChats}
                 sharedChats={sharedChats}
+                streamingChatIds={activeChatIds}
                 onToggleCollapse={() => setCollapsed((prev) => !prev)}
                 onCloseMobile={() => setMobileOpen(false)}
                 onOpenPalette={() => setPaletteOpen(true)}
