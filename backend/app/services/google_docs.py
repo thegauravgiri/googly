@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -497,35 +498,85 @@ async def list_google_docs(
     ]
 
 
-def _extract_markdown_from_docs_json(doc_json: dict[str, Any]) -> str:
-    """Fallback parser converting Google Docs v1 JSON body into clean Markdown."""
+def _extract_markdown_from_docs_body(body: dict[str, Any]) -> str:
+    """Convert a Google Docs DocumentTab/Body JSON object into clean Markdown (paragraphs + tables)."""
     lines: list[str] = []
-    body = doc_json.get("body", {})
     for element in body.get("content", []):
         paragraph = element.get("paragraph")
-        if not paragraph:
+        if paragraph:
+            style = (paragraph.get("paragraphStyle") or {}).get("namedStyleType", "")
+            text_parts: list[str] = []
+            for elem in paragraph.get("elements", []):
+                text_run = elem.get("textRun")
+                if text_run and text_run.get("content"):
+                    text_parts.append(text_run["content"])
+            line = "".join(text_parts).rstrip("\n")
+            if not line.strip():
+                lines.append("")
+                continue
+            if style == "HEADING_1":
+                lines.append(f"# {line}")
+            elif style == "HEADING_2":
+                lines.append(f"## {line}")
+            elif style == "HEADING_3":
+                lines.append(f"### {line}")
+            elif paragraph.get("bullet"):
+                lines.append(f"- {line}")
+            else:
+                lines.append(line)
             continue
-        style = (paragraph.get("paragraphStyle") or {}).get("namedStyleType", "")
-        text_parts: list[str] = []
-        for elem in paragraph.get("elements", []):
-            text_run = elem.get("textRun")
-            if text_run and text_run.get("content"):
-                text_parts.append(text_run["content"])
-        line = "".join(text_parts).rstrip("\n")
-        if not line.strip():
-            lines.append("")
-            continue
-        if style == "HEADING_1":
-            lines.append(f"# {line}")
-        elif style == "HEADING_2":
-            lines.append(f"## {line}")
-        elif style == "HEADING_3":
-            lines.append(f"### {line}")
-        elif paragraph.get("bullet"):
-            lines.append(f"- {line}")
-        else:
-            lines.append(line)
+
+        table = element.get("table")
+        if table:
+            table_rows: list[list[str]] = []
+            for row in table.get("tableRows", []):
+                row_cells: list[str] = []
+                for cell in row.get("tableCells", []):
+                    cell_text = _extract_markdown_from_docs_body({"content": cell.get("content", [])})
+                    row_cells.append(re.sub(r"\s*\n+\s*", " ", cell_text).strip())
+                table_rows.append(row_cells)
+            if table_rows:
+                lines.append("")
+                lines.append(_rows_to_markdown_table(table_rows))
+                lines.append("")
     return "\n".join(lines).strip()
+
+
+def _flatten_doc_tabs(tabs: list[dict[str, Any]], depth: int = 0) -> list[dict[str, Any]]:
+    """Flatten Google Docs API `tabs` tree (including nested `childTabs`) in display order."""
+    flat: list[dict[str, Any]] = []
+    for tab in tabs or []:
+        props = tab.get("tabProperties") or {}
+        doc_tab = tab.get("documentTab") or {}
+        flat.append(
+            {
+                "tab_id": props.get("tabId"),
+                "title": (props.get("title") or "Untitled Tab").strip(),
+                "depth": depth,
+                "body": doc_tab.get("body") or {},
+            }
+        )
+        children = tab.get("childTabs") or []
+        if children:
+            flat.extend(_flatten_doc_tabs(children, depth=depth + 1))
+    return flat
+
+
+def _extract_markdown_from_docs_json(doc_json: dict[str, Any]) -> str:
+    """Convert Google Docs v1 JSON (single-tab or multi-tab) into clean Markdown."""
+    raw_tabs = doc_json.get("tabs") or []
+    if raw_tabs:
+        flattened = _flatten_doc_tabs(raw_tabs)
+        if len(flattened) > 1:
+            sections: list[str] = []
+            for tab in flattened:
+                heading_prefix = "##" if tab["depth"] == 0 else "###"
+                tab_md = _extract_markdown_from_docs_body(tab["body"]) or "_(Empty tab)_"
+                sections.append(f"{heading_prefix} {tab['title']}\n\n{tab_md}")
+            return "\n\n---\n\n".join(sections).strip()
+        if len(flattened) == 1:
+            return _extract_markdown_from_docs_body(flattened[0]["body"])
+    return _extract_markdown_from_docs_body(doc_json.get("body") or {})
 
 
 async def read_google_doc_markdown(
@@ -555,35 +606,56 @@ async def read_google_doc_markdown(
             )
         meta = meta_resp.json()
 
-        # Prefer Google Drive native Markdown export
-        exp_resp = await client.get(
-            f"{GOOGLE_DRIVE_API}/files/{file_id}/export",
-            params={"mimeType": "text/markdown"},
-            headers=headers,
-        )
-        content_md: str
-        if exp_resp.status_code == 200:
-            content_md = exp_resp.text.strip()
-        else:
-            # Fallback to Google Docs v1 JSON API
-            doc_resp = await client.get(f"{GOOGLE_DOCS_API}/{file_id}", headers=headers)
-            if doc_resp.status_code == 200:
-                content_md = _extract_markdown_from_docs_json(doc_resp.json())
-            else:
-                txt_resp = await client.get(
-                    f"{GOOGLE_DRIVE_API}/files/{file_id}/export",
-                    params={"mimeType": "text/plain"},
-                    headers=headers,
-                )
-                if txt_resp.status_code >= 400:
-                    raise GooglyError(
-                        status_code=502,
-                        detail=f"Failed to export Google Doc content ({txt_resp.status_code})",
-                        code="GOOGLE_DOC_EXPORT_FAILED",
-                    )
-                content_md = txt_resp.text.strip()
+        # Check Google Docs v1 API with includeTabsContent=true first so multi-tab docs
+        # do not silently lose tabs 2..N (Drive markdown export only includes tab 1).
+        tab_titles: list[str] = []
+        docs_json: dict[str, Any] | None = None
+        try:
+            tabs_resp = await client.get(
+                f"{GOOGLE_DOCS_API}/{file_id}",
+                params={"includeTabsContent": "true"},
+                headers=headers,
+            )
+            if tabs_resp.status_code == 200:
+                docs_json = tabs_resp.json()
+                flattened_tabs = _flatten_doc_tabs(docs_json.get("tabs") or [])
+                tab_titles = [t["title"] for t in flattened_tabs]
+        except Exception:
+            docs_json = None
 
-    return {
+        content_md: str
+        if len(tab_titles) > 1 and docs_json is not None:
+            content_md = _extract_markdown_from_docs_json(docs_json)
+        else:
+            # Single-tab doc: prefer Drive's native Markdown export for rich inline links/formatting
+            exp_resp = await client.get(
+                f"{GOOGLE_DRIVE_API}/files/{file_id}/export",
+                params={"mimeType": "text/markdown"},
+                headers=headers,
+            )
+            if exp_resp.status_code == 200:
+                content_md = exp_resp.text.strip()
+            elif docs_json is not None:
+                content_md = _extract_markdown_from_docs_json(docs_json)
+            else:
+                doc_resp = await client.get(f"{GOOGLE_DOCS_API}/{file_id}", headers=headers)
+                if doc_resp.status_code == 200:
+                    content_md = _extract_markdown_from_docs_json(doc_resp.json())
+                else:
+                    txt_resp = await client.get(
+                        f"{GOOGLE_DRIVE_API}/files/{file_id}/export",
+                        params={"mimeType": "text/plain"},
+                        headers=headers,
+                    )
+                    if txt_resp.status_code >= 400:
+                        raise GooglyError(
+                            status_code=502,
+                            detail=f"Failed to export Google Doc content ({txt_resp.status_code})",
+                            code="GOOGLE_DOC_EXPORT_FAILED",
+                        )
+                    content_md = txt_resp.text.strip()
+
+    result: dict[str, Any] = {
         "file_id": meta.get("id", file_id),
         "name": meta.get("name", "Untitled Document"),
         "web_view_link": meta.get("webViewLink")
@@ -591,6 +663,9 @@ async def read_google_doc_markdown(
         "modified_time": meta.get("modifiedTime"),
         "content_md": content_md,
     }
+    if tab_titles:
+        result["tabs"] = tab_titles
+    return result
 
 
 async def import_google_doc_to_kb(
@@ -1171,8 +1246,11 @@ def _rows_to_markdown_table(values: list[list[Any]]) -> str:
 
 def _format_sheet_kb_markdown(sheet: dict[str, Any]) -> str:
     title = sheet.get("title") or "Google Sheet"
+    tabs_included = sheet.get("tabs_included") or []
     rng = sheet.get("range") or "A1:Z200"
     table_md = sheet.get("markdown_table") or "_(Empty sheet range)_"
+    if len(tabs_included) > 1:
+        return f"# {title}\n\n_Tabs: {', '.join(tabs_included)}_\n\n{table_md}".strip()
     return f"# {title}\n\n_Range: `{rng}`_\n\n{table_md}".strip()
 
 
@@ -1231,26 +1309,76 @@ async def read_google_sheet(
                 }
             )
 
-        effective_range = (range_a1 or "").strip()
-        if not effective_range:
-            first_title = sheets_meta[0]["title"] if sheets_meta else "Sheet1"
-            effective_range = f"{_quote_sheet_title(first_title)}!A1:Z200"
+        explicit_range = (range_a1 or "").strip()
+        tabs_included: list[str] = []
 
-        val_resp = await client.get(
-            f"{GOOGLE_SHEETS_API}/{spreadsheet_id}/values/{quote(effective_range, safe='')}",
-            headers=headers,
-        )
-        _raise_google_api_error(
-            val_resp,
-            service="Google Sheets",
-            not_found_detail="Google Sheet range not found",
-            error_code="GOOGLE_SHEETS_ERROR",
-        )
-        val_data = val_resp.json()
+        if explicit_range or len(sheets_meta) <= 1:
+            effective_range = explicit_range or (
+                f"{_quote_sheet_title(sheets_meta[0]['title'] if sheets_meta else 'Sheet1')}!A1:Z200"
+            )
+            val_resp = await client.get(
+                f"{GOOGLE_SHEETS_API}/{spreadsheet_id}/values/{quote(effective_range, safe='')}",
+                headers=headers,
+            )
+            _raise_google_api_error(
+                val_resp,
+                service="Google Sheets",
+                not_found_detail="Google Sheet range not found",
+                error_code="GOOGLE_SHEETS_ERROR",
+            )
+            val_data = val_resp.json()
+            raw_values = val_data.get("values") or []
+            values = [[str(c) if c is not None else "" for c in row] for row in raw_values]
+            col_count = max((len(r) for r in values), default=0)
+            result_range = val_data.get("range") or effective_range
+            markdown_table = _rows_to_markdown_table(values)
+            if sheets_meta:
+                tabs_included = [sheets_meta[0]["title"]]
+        else:
+            target_sheets = sheets_meta[:20]
+            tab_ranges = [f"{_quote_sheet_title(s['title'])}!A1:Z200" for s in target_sheets]
+            batch_resp = await client.get(
+                f"{GOOGLE_SHEETS_API}/{spreadsheet_id}/values:batchGet",
+                params=[("ranges", rng) for rng in tab_ranges],
+                headers=headers,
+            )
+            value_ranges: list[dict[str, Any]] = []
+            if batch_resp.status_code == 200:
+                value_ranges = (batch_resp.json().get("valueRanges") or [])
+            else:
+                for rng in tab_ranges:
+                    single_resp = await client.get(
+                        f"{GOOGLE_SHEETS_API}/{spreadsheet_id}/values/{quote(rng, safe='')}",
+                        headers=headers,
+                    )
+                    if single_resp.status_code == 200:
+                        value_ranges.append(single_resp.json())
+                    else:
+                        value_ranges.append({"range": rng, "values": []})
 
-    raw_values = val_data.get("values") or []
-    values = [[str(c) if c is not None else "" for c in row] for row in raw_values]
-    col_count = max((len(r) for r in values), default=0)
+            tab_sections: list[str] = []
+            first_nonempty_values: list[list[str]] | None = None
+            first_values: list[list[str]] = []
+            first_range = tab_ranges[0]
+
+            for idx, s in enumerate(target_sheets):
+                tab_title = str(s["title"])
+                tabs_included.append(tab_title)
+                vr = value_ranges[idx] if idx < len(value_ranges) else {}
+                raw_vr_vals = vr.get("values") or []
+                tab_vals = [[str(c) if c is not None else "" for c in row] for row in raw_vr_vals]
+                if idx == 0:
+                    first_values = tab_vals
+                    first_range = vr.get("range") or tab_ranges[0]
+                if first_nonempty_values is None and tab_vals:
+                    first_nonempty_values = tab_vals
+                tab_sections.append(f"## {tab_title}\n\n{_rows_to_markdown_table(tab_vals)}")
+
+            values = first_nonempty_values if first_nonempty_values is not None else first_values
+            col_count = max((len(r) for r in values), default=0)
+            result_range = first_range
+            markdown_table = "\n\n---\n\n".join(tab_sections).strip()
+
     title = (meta.get("properties") or {}).get("title") or "Untitled Spreadsheet"
     web_view_link = (
         meta.get("spreadsheetUrl")
@@ -1262,11 +1390,12 @@ async def read_google_sheet(
         "title": title,
         "web_view_link": web_view_link,
         "sheets": sheets_meta,
-        "range": val_data.get("range") or effective_range,
+        "tabs_included": tabs_included,
+        "range": result_range,
         "values": values,
         "row_count": len(values),
         "col_count": col_count,
-        "markdown_table": _rows_to_markdown_table(values),
+        "markdown_table": markdown_table,
     }
 
 

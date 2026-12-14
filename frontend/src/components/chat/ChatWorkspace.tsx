@@ -18,6 +18,12 @@ import {
 } from "lucide-react";
 import { api, ApiError } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import {
+  normalizeArtifact,
+  upsertArtifact,
+  upsertAsset,
+  useChatStreams,
+} from "@/lib/chat-streams";
 import { useSpace } from "@/lib/space";
 import {
   DEFAULT_GEMINI_MODELS,
@@ -25,14 +31,12 @@ import {
   type ChatArtifact,
   type ChatAsset,
   type ChatDetailOut,
-  type ChatSseEvent,
   type CitationOut,
   type McpServerOut,
   type MemoryOut,
   type MessageOut,
   type ModelDescriptor,
   type SkillOut,
-  type ToolCallOut,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { BrandMark, Button, Skeleton, useToast } from "@/components/ui";
@@ -45,56 +49,11 @@ import { MessageItem } from "./MessageItem";
 import { ShareModal } from "./ShareModal";
 import { FEATURED_STARTER_PROMPTS, ROLE_STARTER_PROMPTS } from "./starters";
 
-const PENDING_PROMPT_KEY = "googly_pending_chat_prompt";
-
-interface PendingPromptPayload {
-  chatId: string;
-  content: string;
-  model: AllowedGeminiModel;
-  activeSkillIds: string[];
-  activeMcpIds: string[];
-  useKbGrounding: boolean;
-  attachedAssets?: ChatAsset[];
-}
-
 function getGreeting(): string {
   const hour = new Date().getHours();
   if (hour < 12) return "Good morning";
   if (hour < 17) return "Good afternoon";
   return "Good evening";
-}
-
-function normalizeArtifact(raw: ChatArtifact): ChatArtifact {
-  const id = raw.id || raw.artifact_id || `art-${Date.now()}`;
-  return {
-    ...raw,
-    id,
-    width: Number(raw.width) || 1080,
-    height: Number(raw.height) || 1080,
-    version: Number(raw.version) || 1,
-    asset_ids: Array.isArray(raw.asset_ids) ? raw.asset_ids : [],
-  };
-}
-
-function upsertArtifact(
-  list: ChatArtifact[],
-  incoming: ChatArtifact
-): ChatArtifact[] {
-  const norm = normalizeArtifact(incoming);
-  const exists = list.some((a) => a.id === norm.id);
-  const next = exists
-    ? list.map((a) => (a.id === norm.id ? norm : a))
-    : [...list, norm];
-  return next.sort(
-    (a, b) =>
-      (a.version || 0) - (b.version || 0) ||
-      a.created_at.localeCompare(b.created_at)
-  );
-}
-
-function upsertAsset(list: ChatAsset[], incoming: ChatAsset): ChatAsset[] {
-  const filtered = list.filter((a) => a.id !== incoming.id);
-  return [incoming, ...filtered];
 }
 
 export function ChatWorkspace({
@@ -109,6 +68,8 @@ export function ChatWorkspace({
   const { user } = useAuth();
   const { activeSpace, activeSpaceId } = useSpace();
   const { refreshChats, refreshWorkspaceMeta } = useWorkspaceShell();
+  const { streamsByChatId, startStream, stopStream, acknowledgeCompleted } =
+    useChatStreams();
   const toast = useToast();
   const router = useRouter();
 
@@ -152,26 +113,36 @@ export function ChatWorkspace({
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
 
-  // Composer & Streaming state
+  // Composer & Workspace-persisted Streaming state
   const [input, setInput] = useState(initialPrompt || "");
-  const [isStreaming, setIsStreaming] = useState(false);
-  const [streamStage, setStreamStage] = useState<string | null>(null);
-  const [streamError, setStreamError] = useState<{
-    message: string;
-    code?: string;
-  } | null>(null);
-  const [streamingAssistant, setStreamingAssistant] = useState<{
-    content: string;
-    toolCalls: ToolCallOut[];
-    citations: CitationOut[];
-    thought: string;
-    generatedAssets: ChatAsset[];
-    artifacts: ChatArtifact[];
-  } | null>(null);
-
-  const abortRef = useRef<AbortController | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
-  const autoSentRef = useRef(false);
+  const syncedArtifactIdsRef = useRef<Set<string>>(new Set());
+
+  const activeStream = chatId ? streamsByChatId[chatId] : undefined;
+  const isStreaming = Boolean(activeStream?.isStreaming);
+  const streamStage = activeStream?.stage ?? null;
+  const streamError = activeStream?.error ?? null;
+  const streamingAssistant = activeStream?.assistant ?? null;
+
+  const displayedMessages = useMemo(() => {
+    const out = [...messages];
+    const seen = new Set(out.map((m) => m.id));
+    const appendUnique = (m: MessageOut | null | undefined) => {
+      if (m && !seen.has(m.id)) {
+        seen.add(m.id);
+        out.push(m);
+      }
+    };
+    appendUnique(activeStream?.persistedUserMessage);
+    if (!activeStream?.persistedUserMessage) {
+      appendUnique(activeStream?.optimisticUserMessage);
+    }
+    appendUnique(activeStream?.completedMessage);
+    if (!activeStream?.completedMessage) {
+      appendUnique(activeStream?.partialMessage);
+    }
+    return out;
+  }, [messages, activeStream]);
 
   const loadCatalogs = useCallback(async () => {
     const [modelsRes, skillsRes, mcpRes, memRes] = await Promise.allSettled([
@@ -296,7 +267,7 @@ export function ChatWorkspace({
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [
-    messages.length,
+    displayedMessages.length,
     streamingAssistant?.content,
     streamingAssistant?.toolCalls.length,
     streamingAssistant?.generatedAssets.length,
@@ -351,319 +322,90 @@ export function ChatWorkspace({
     setAttachedAssets((prev) => prev.filter((a) => a.id !== assetId));
   }, []);
 
-  const runStream = useCallback(
-    async (
-      targetChatId: string,
-      content: string,
-      opts: {
-        model: AllowedGeminiModel;
-        skillIds: string[];
-        mcpIds: string[];
-        kbGrounding: boolean;
-        attachedAssets?: ChatAsset[];
-      }
-    ) => {
-      abortRef.current?.abort();
-      const controller = new AbortController();
-      abortRef.current = controller;
-
-      setIsStreaming(true);
-      setStreamError(null);
-      setStreamStage("Thinking...");
-
-      const stagedAssets = opts.attachedAssets || [];
-      const attachmentIds = stagedAssets.map((a) => a.id);
-
-      const optimisticUserId = `temp-user-${Date.now()}`;
-      const optimisticUser: MessageOut = {
-        id: optimisticUserId,
-        chat_id: targetChatId,
-        sender_id: user?.id || null,
-        sender_name: user?.full_name || "You",
-        role: "user",
-        content,
-        tool_calls: [],
-        citations: [],
-        attachments: stagedAssets.map((a) => ({
-          id: a.id,
-          url: a.url,
-          filename: a.filename,
-          mime_type: a.mime_type,
-          width: a.width,
-          height: a.height,
-          source: a.source,
-        })),
-        created_at: new Date().toISOString(),
-      };
-      setMessages((prev) => [...prev, optimisticUser]);
-      setStreamingAssistant({
-        content: "",
-        toolCalls: [],
-        citations: [],
-        thought: "",
-        generatedAssets: [],
-        artifacts: [],
-      });
-
-      let finalized = false;
-
-      await api.chats.stream(
-        targetChatId,
-        {
-          content,
-          model: opts.model,
-          active_skill_ids: opts.skillIds,
-          active_mcp_ids: opts.mcpIds,
-          use_kb_grounding: opts.kbGrounding,
-          attachment_asset_ids: attachmentIds,
-        },
-        {
-          onEvent: (evt: ChatSseEvent) => {
-            switch (evt.event) {
-              case "user_message": {
-                const persisted = evt.data.message;
-                setMessages((prev) =>
-                  prev.map((m) => (m.id === optimisticUserId ? persisted : m))
-                );
-                break;
-              }
-              case "status": {
-                setStreamStage(evt.data.label || "Working...");
-                break;
-              }
-              case "citations": {
-                const cits = evt.data.citations || [];
-                setStreamingAssistant((prev) =>
-                  prev ? { ...prev, citations: cits } : prev
-                );
-                break;
-              }
-              case "tool_call":
-              case "tool_start": {
-                const tc: ToolCallOut = {
-                  id: evt.data.id || `tc-${Date.now()}`,
-                  name: evt.data.name,
-                  source: evt.data.source || "builtin",
-                  args: evt.data.args || {},
-                  status: "running",
-                };
-                setStreamStage(
-                  tc.name === "generate_image"
-                    ? "Generating image..."
-                    : tc.name === "render_html_artifact"
-                      ? "Rendering artifact..."
-                      : `Running ${tc.name}...`
-                );
-                setStreamingAssistant((prev) =>
-                  prev
-                    ? { ...prev, toolCalls: [...prev.toolCalls, tc] }
-                    : prev
-                );
-                break;
-              }
-              case "tool_result": {
-                setStreamingAssistant((prev) => {
-                  if (!prev) return prev;
-                  const exists = prev.toolCalls.some(
-                    (t) => t.id === evt.data.id
-                  );
-                  const nextCalls: ToolCallOut[] = exists
-                    ? prev.toolCalls.map((t) =>
-                        t.id === evt.data.id
-                          ? {
-                              ...t,
-                              result: evt.data.result,
-                              duration_ms: evt.data.duration_ms,
-                              status: evt.data.status || "ok",
-                            }
-                          : t
-                      )
-                    : [
-                        ...prev.toolCalls,
-                        {
-                          id: evt.data.id || `tc-${Date.now()}`,
-                          name: evt.data.name,
-                          source: evt.data.source || "builtin",
-                          args: {},
-                          result: evt.data.result,
-                          duration_ms: evt.data.duration_ms,
-                          status: evt.data.status || "ok",
-                        },
-                      ];
-                  return { ...prev, toolCalls: nextCalls };
-                });
-                break;
-              }
-              case "asset_created": {
-                const createdAsset = evt.data;
-                setThreadAssets((prev) => upsertAsset(prev, createdAsset));
-                setStreamingAssistant((prev) =>
-                  prev
-                    ? {
-                        ...prev,
-                        generatedAssets: [
-                          ...prev.generatedAssets.filter(
-                            (a) => a.id !== createdAsset.id
-                          ),
-                          createdAsset,
-                        ],
-                      }
-                    : prev
-                );
-                break;
-              }
-              case "artifact_created": {
-                const createdArtifact = normalizeArtifact(evt.data);
-                setThreadArtifacts((prev) =>
-                  upsertArtifact(prev, createdArtifact)
-                );
-                setStreamingAssistant((prev) =>
-                  prev
-                    ? {
-                        ...prev,
-                        artifacts: upsertArtifact(
-                          prev.artifacts,
-                          createdArtifact
-                        ),
-                      }
-                    : prev
-                );
-                setActiveArtifact(createdArtifact);
-                setInspectorOpen(false);
-                break;
-              }
-              case "thought": {
-                setStreamingAssistant((prev) =>
-                  prev
-                    ? {
-                        ...prev,
-                        thought: `${prev.thought}${evt.data.delta || ""}`,
-                      }
-                    : prev
-                );
-                break;
-              }
-              case "token": {
-                setStreamStage(null);
-                setStreamingAssistant((prev) =>
-                  prev
-                    ? {
-                        ...prev,
-                        content: `${prev.content}${evt.data.delta || ""}`,
-                      }
-                    : prev
-                );
-                break;
-              }
-              case "done": {
-                finalized = true;
-                const finalMsg = evt.data.message;
-                setMessages((prev) => [...prev, finalMsg]);
-                if (finalMsg.artifacts?.length) {
-                  setThreadArtifacts((prev) => {
-                    let next = prev;
-                    for (const art of finalMsg.artifacts || []) {
-                      next = upsertArtifact(next, art);
-                    }
-                    return next;
-                  });
-                }
-                setStreamingAssistant(null);
-                setStreamStage(null);
-                setIsStreaming(false);
-                if (evt.data.chat_title) {
-                  setChat((prev) =>
-                    prev ? { ...prev, title: evt.data.chat_title! } : prev
-                  );
-                  setTitleDraft(evt.data.chat_title);
-                }
-                void refreshChats();
-                void api.assets
-                  .list(targetChatId, 80)
-                  .then((res) => setThreadAssets(res.items || []))
-                  .catch(() => {});
-                break;
-              }
-              case "error": {
-                setStreamError({
-                  message: evt.data.message || "Stream encountered an error.",
-                  code: evt.data.code,
-                });
-                setIsStreaming(false);
-                setStreamStage(null);
-                break;
-              }
-              default:
-                break;
-            }
-          },
-          onError: (err) => {
-            setStreamError({
-              message: err.message,
-              code: err instanceof ApiError ? err.code : undefined,
-            });
-            setIsStreaming(false);
-            setStreamStage(null);
-          },
-          onClose: () => {
-            setIsStreaming(false);
-            setStreamStage(null);
-            if (!finalized) {
-              setStreamingAssistant((curr) => {
-                if (
-                  curr &&
-                  (curr.content.trim() ||
-                    curr.artifacts.length > 0 ||
-                    curr.generatedAssets.length > 0)
-                ) {
-                  setMessages((prev) => [
-                    ...prev,
-                    {
-                      id: `partial-${Date.now()}`,
-                      chat_id: targetChatId,
-                      sender_id: null,
-                      role: "assistant",
-                      content: curr.content,
-                      tool_calls: curr.toolCalls,
-                      citations: curr.citations,
-                      artifacts: curr.artifacts,
-                      created_at: new Date().toISOString(),
-                    },
-                  ]);
-                }
-                return null;
-              });
-            }
-          },
-        },
-        controller.signal
-      );
-    },
-    [user?.id, user?.full_name, refreshChats]
-  );
-
-  // Pick up handoff prompt from /chat -> /chat/[id]
+  // Sync live generated assets & artifacts from active background stream into current thread view
   useEffect(() => {
-    if (!chatId || loadingThread || autoSentRef.current) return;
-    try {
-      const raw = window.sessionStorage.getItem(PENDING_PROMPT_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw) as PendingPromptPayload;
-      if (parsed.chatId === chatId) {
-        window.sessionStorage.removeItem(PENDING_PROMPT_KEY);
-        autoSentRef.current = true;
-        void runStream(chatId, parsed.content, {
-          model: parsed.model,
-          skillIds: parsed.activeSkillIds,
-          mcpIds: parsed.activeMcpIds,
-          kbGrounding: parsed.useKbGrounding,
-          attachedAssets: parsed.attachedAssets || [],
-        });
-      }
-    } catch {
-      // Ignore storage errors
+    if (!chatId || !streamingAssistant) return;
+    if (streamingAssistant.generatedAssets.length > 0) {
+      setThreadAssets((prev) => {
+        let next = prev;
+        for (const a of streamingAssistant.generatedAssets) {
+          next = upsertAsset(next, a);
+        }
+        return next;
+      });
     }
-  }, [chatId, loadingThread, runStream]);
+    if (streamingAssistant.artifacts.length > 0) {
+      let newest: ChatArtifact | null = null;
+      setThreadArtifacts((prev) => {
+        let next = prev;
+        for (const art of streamingAssistant.artifacts) {
+          next = upsertArtifact(next, art);
+          if (!syncedArtifactIdsRef.current.has(art.id)) {
+            syncedArtifactIdsRef.current.add(art.id);
+            newest = normalizeArtifact(art);
+          }
+        }
+        return next;
+      });
+      if (newest) {
+        setActiveArtifact(newest);
+        setInspectorOpen(false);
+      }
+    }
+  }, [chatId, streamingAssistant]);
+
+  // Merge finished/stopped stream results cleanly into loaded messages once viewed
+  useEffect(() => {
+    if (!chatId || !activeStream || activeStream.isStreaming) return;
+    const finalAssistant = activeStream.completedMessage || activeStream.partialMessage;
+    const userMsg = activeStream.persistedUserMessage;
+
+    if (!finalAssistant && !userMsg) return;
+
+    if (finalAssistant || (userMsg && !activeStream.error)) {
+      setMessages((prev) => {
+        const next = [...prev];
+        const seen = new Set(next.map((m) => m.id));
+        if (userMsg && !seen.has(userMsg.id)) {
+          seen.add(userMsg.id);
+          next.push(userMsg);
+        }
+        if (finalAssistant && !seen.has(finalAssistant.id)) {
+          seen.add(finalAssistant.id);
+          next.push(finalAssistant);
+        }
+        return next;
+      });
+    }
+
+    if (finalAssistant?.artifacts?.length) {
+      setThreadArtifacts((prev) => {
+        let next = prev;
+        for (const art of finalAssistant.artifacts || []) {
+          next = upsertArtifact(next, art);
+        }
+        return next;
+      });
+    }
+
+    if (activeStream.completedTitle) {
+      setChat((prev) =>
+        prev ? { ...prev, title: activeStream.completedTitle! } : prev
+      );
+      setTitleDraft(activeStream.completedTitle);
+    }
+
+    if (activeStream.completedMessage) {
+      void api.assets
+        .list(chatId, 80)
+        .then((res) => setThreadAssets(res.items || []))
+        .catch(() => {});
+    }
+
+    if (finalAssistant && !activeStream.error) {
+      acknowledgeCompleted(chatId);
+    }
+  }, [chatId, activeStream, acknowledgeCompleted]);
 
   const handleSend = async (overridePrompt?: string) => {
     const rawText = (overridePrompt ?? input).trim();
@@ -680,6 +422,11 @@ export function ChatWorkspace({
       setAttachedAssets([]);
     }
 
+    const senderMeta = {
+      id: user?.id || null,
+      fullName: user?.full_name || "You",
+    };
+
     if (!chatId) {
       try {
         const created = await api.chats.create({
@@ -689,18 +436,17 @@ export function ChatWorkspace({
           active_mcp_ids: activeMcpIds,
           event_space_id: activeSpace?.id ?? null,
         });
-        const pending: PendingPromptPayload = {
-          chatId: created.id,
-          content: text,
-          model: selectedModel,
-          activeSkillIds,
-          activeMcpIds,
-          useKbGrounding,
-          attachedAssets: stagedAssets,
-        };
-        window.sessionStorage.setItem(
-          PENDING_PROMPT_KEY,
-          JSON.stringify(pending)
+        void startStream(
+          created.id,
+          text,
+          {
+            model: selectedModel,
+            skillIds: activeSkillIds,
+            mcpIds: activeMcpIds,
+            kbGrounding: useKbGrounding,
+            attachedAssets: stagedAssets,
+          },
+          senderMeta
         );
         void refreshChats();
         router.push(`/chat/${created.id}`);
@@ -715,19 +461,22 @@ export function ChatWorkspace({
       return;
     }
 
-    await runStream(chatId, text, {
-      model: selectedModel,
-      skillIds: activeSkillIds,
-      mcpIds: activeMcpIds,
-      kbGrounding: useKbGrounding,
-      attachedAssets: stagedAssets,
-    });
+    await startStream(
+      chatId,
+      text,
+      {
+        model: selectedModel,
+        skillIds: activeSkillIds,
+        mcpIds: activeMcpIds,
+        kbGrounding: useKbGrounding,
+        attachedAssets: stagedAssets,
+      },
+      senderMeta
+    );
   };
 
   const handleStopStream = () => {
-    abortRef.current?.abort();
-    setIsStreaming(false);
-    setStreamStage(null);
+    if (chatId) stopStream(chatId);
   };
 
   const toggleSkill = (skillId: string) => {
@@ -769,14 +518,14 @@ export function ChatWorkspace({
 
   const allCitations = useMemo(() => {
     const list: CitationOut[] = [];
-    for (const m of messages) {
+    for (const m of displayedMessages) {
       if (m.citations) list.push(...m.citations);
     }
     if (streamingAssistant?.citations) {
       list.push(...streamingAssistant.citations);
     }
     return list;
-  }, [messages, streamingAssistant?.citations]);
+  }, [displayedMessages, streamingAssistant?.citations]);
 
   const activeSkills = useMemo(
     () => skills.filter((s) => activeSkillIds.includes(s.id)),
@@ -784,11 +533,12 @@ export function ChatWorkspace({
   );
 
   const lastAssistantId = useMemo(() => {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].role === "assistant") return messages[i].id;
+    for (let i = displayedMessages.length - 1; i >= 0; i--) {
+      if (displayedMessages[i].role === "assistant")
+        return displayedMessages[i].id;
     }
     return null;
-  }, [messages]);
+  }, [displayedMessages]);
 
   const latestArtifact = useMemo(() => {
     if (threadArtifacts.length === 0) return null;
@@ -802,7 +552,7 @@ export function ChatWorkspace({
   const isEmptyState =
     !loadingThread &&
     !threadError &&
-    messages.length === 0 &&
+    displayedMessages.length === 0 &&
     !streamingAssistant;
 
   const starterChips = useMemo(() => {
@@ -1036,7 +786,7 @@ export function ChatWorkspace({
                 </div>
               ) : (
                 <div className="mx-auto max-w-3xl space-y-7 px-4 py-7">
-                  {messages.map((msg) => (
+                  {displayedMessages.map((msg) => (
                     <MessageItem
                       key={msg.id}
                       message={msg}

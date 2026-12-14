@@ -13,6 +13,26 @@ import {
 import type { ToolCallOut } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+function formatToolLabel(name: string): string {
+  switch (name) {
+    case "search_knowledge_base":
+      return "Searched Knowledge Base";
+    case "get_kb_document":
+      return "Read Knowledge Base doc";
+    case "search_memories":
+      return "Checked memory";
+    case "save_user_memory":
+    case "save_global_memory":
+      return "Saved memory";
+    case "update_memory":
+      return "Updated memory";
+    case "delete_memory":
+      return "Forgot memory";
+    default:
+      return name;
+  }
+}
+
 function formatJsonPreview(val: unknown): string {
   if (val === undefined || val === null) return "";
   if (typeof val === "string") {
@@ -101,7 +121,7 @@ export function ToolCallAccordion({
                       <Wrench className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" />
                     )}
                     <span className="font-mono text-[12px] text-[var(--ink-primary)] truncate">
-                      {tc.name}
+                      {formatToolLabel(tc.name)}
                     </span>
                     {mcpServerName && (
                       <span className="text-[11.5px] text-[var(--ink-muted)] truncate">

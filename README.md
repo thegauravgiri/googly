@@ -163,7 +163,7 @@ On first startup (when the `users` table is empty), Googly automatically runs it
 | :--- | :--- |
 | `GOOGLY_ADMIN_EMAIL` | `admin@gdgkathmandu.org` |
 | `GOOGLY_ADMIN_PASSWORD` | `googly-dev-2026` |
-| `GOOGLY_ADMIN_NAME` | `Badal Raut` |
+| `GOOGLY_ADMIN_NAME` | `GDG Kathmandu` |
 
 > **Security Recommendation:** Override `GOOGLY_ADMIN_EMAIL` and `GOOGLY_ADMIN_PASSWORD` in `.env` before first boot in any shared or internet-facing deployment.
 
@@ -434,7 +434,7 @@ See [.env.example](.env.example) for the complete annotated template.
 | `ENABLE_ANTIGRAVITY_SDK` | No | `false` | Enable optional local `google-antigravity` Python SDK hook |
 | `GOOGLY_ADMIN_EMAIL` | No | `admin@gdgkathmandu.org` | Initial bootstrap admin email (used only when DB has 0 users) |
 | `GOOGLY_ADMIN_PASSWORD` | No | `googly-dev-2026` | Initial bootstrap admin password |
-| `GOOGLY_ADMIN_NAME` | No | `Badal Raut` | Initial bootstrap admin display name |
+| `GOOGLY_ADMIN_NAME` | No | `GDG Kathmandu` | Initial bootstrap admin display name |
 
 ---
 

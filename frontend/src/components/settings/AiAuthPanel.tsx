@@ -13,7 +13,7 @@ import {
   Save,
   Trash2,
 } from "lucide-react";
-import { api, API_BASE_URL, ApiError } from "@/lib/api";
+import { api, ApiError } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import {
   DEFAULT_GEMINI_MODELS,
@@ -32,16 +32,6 @@ import {
   useToast,
 } from "@/components/ui";
 import { useWorkspaceShell } from "@/components/layout";
-
-const DEFAULT_GOOGLE_REDIRECT_URI = `${API_BASE_URL}/api/v1/integrations/google/callback`;
-
-const VERTEX_LOCATIONS = [
-  "us-central1",
-  "asia-south1",
-  "asia-southeast1",
-  "europe-west4",
-  "global",
-];
 
 const SOURCE_LABELS: Record<CredentialSource, string> = {
   byok: "Personal key",
@@ -67,25 +57,12 @@ export function AiAuthPanel() {
   const [savingWsAi, setSavingWsAi] = useState(false);
 
   const [byokInput, setByokInput] = useState("");
-  const [vertexEnabled, setVertexEnabled] = useState(
-    Boolean(user?.vertex_enabled)
-  );
   const [savingByok, setSavingByok] = useState(false);
-
-  const [googleClientId, setGoogleClientId] = useState("");
-  const [googleClientSecret, setGoogleClientSecret] = useState("");
-  const [googleRedirectUri, setGoogleRedirectUri] = useState(
-    DEFAULT_GOOGLE_REDIRECT_URI
-  );
-  const [vertexProjectId, setVertexProjectId] = useState("");
-  const [vertexLocation, setVertexLocation] = useState("us-central1");
-  const [savingGoogle, setSavingGoogle] = useState(false);
 
   const [antigravityEnabled, setAntigravityEnabled] = useState(false);
   const [savingAgy, setSavingAgy] = useState(false);
 
   // Progressive disclosure accordions (collapsed by default)
-  const [oauthExpanded, setOauthExpanded] = useState(false);
   const [sdkExpanded, setSdkExpanded] = useState(false);
 
   const [testingTarget, setTestingTarget] = useState<
@@ -109,12 +86,6 @@ export function AiAuthPanel() {
         const data = wsRes.value;
         setWs(data);
         setDefaultModel(data.default_model);
-        setGoogleClientId(data.google_client_id || "");
-        setGoogleRedirectUri(
-          data.google_redirect_uri || DEFAULT_GOOGLE_REDIRECT_URI
-        );
-        setVertexProjectId(data.vertex_project_id || "");
-        setVertexLocation(data.vertex_location || "us-central1");
         setAntigravityEnabled(Boolean(data.antigravity_enabled));
       }
       if (modRes.status === "fulfilled" && modRes.value.items?.length) {
@@ -128,10 +99,6 @@ export function AiAuthPanel() {
   useEffect(() => {
     void loadSettings();
   }, [loadSettings]);
-
-  useEffect(() => {
-    setVertexEnabled(Boolean(user?.vertex_enabled));
-  }, [user?.vertex_enabled]);
 
   const handleSaveWorkspaceAi = async (clearKey = false) => {
     if (!isAdmin) return;
@@ -164,9 +131,7 @@ export function AiAuthPanel() {
   const handleSaveByok = async (clearKey = false) => {
     setSavingByok(true);
     try {
-      const payload: { byok_gemini_key?: string; vertex_enabled: boolean } = {
-        vertex_enabled: vertexEnabled,
-      };
+      const payload: { byok_gemini_key?: string } = {};
       if (clearKey) {
         payload.byok_gemini_key = "";
       } else if (byokInput.trim()) {
@@ -184,41 +149,6 @@ export function AiAuthPanel() {
       );
     } finally {
       setSavingByok(false);
-    }
-  };
-
-  const handleSaveGoogleConfig = async (clearSecret = false) => {
-    if (!isAdmin) return;
-    setSavingGoogle(true);
-    try {
-      const payload: {
-        google_client_id: string;
-        google_client_secret?: string;
-        google_redirect_uri: string;
-        vertex_project_id: string;
-        vertex_location: string;
-      } = {
-        google_client_id: googleClientId.trim(),
-        google_redirect_uri: googleRedirectUri.trim(),
-        vertex_project_id: vertexProjectId.trim(),
-        vertex_location: vertexLocation,
-      };
-      if (clearSecret) {
-        payload.google_client_secret = "";
-      } else if (googleClientSecret.trim()) {
-        payload.google_client_secret = googleClientSecret.trim();
-      }
-      const updated = await api.settings.updateWorkspace(payload);
-      setWs(updated);
-      setGoogleClientSecret("");
-      toast.success("Google OAuth config saved");
-    } catch (err) {
-      toast.error(
-        "Save failed",
-        err instanceof ApiError ? err.detail : undefined
-      );
-    } finally {
-      setSavingGoogle(false);
     }
   };
 
@@ -289,9 +219,6 @@ export function AiAuthPanel() {
   }
 
   const activeSource = ws?.active_credential_source || "none";
-  const oauthConfigured = Boolean(
-    ws?.google_client_id && ws?.has_google_client_secret
-  );
 
   return (
     <div className="divide-y divide-[var(--border-hairline)]">
@@ -495,134 +422,7 @@ export function AiAuthPanel() {
         </div>
       </section>
 
-      {/* 4. Collapsible Google OAuth & Vertex AI */}
-      <section className="py-5">
-        <button
-          type="button"
-          onClick={() => setOauthExpanded((p) => !p)}
-          className="flex w-full items-center justify-between gap-3 text-left cursor-pointer"
-        >
-          <span className="inline-flex items-center gap-1.5 text-[14px] font-semibold text-[var(--ink-primary)]">
-            {oauthExpanded ? (
-              <ChevronDown className="h-4 w-4 text-[var(--ink-muted)]" />
-            ) : (
-              <ChevronRight className="h-4 w-4 text-[var(--ink-muted)]" />
-            )}
-            <span>Google OAuth &amp; Vertex AI</span>
-          </span>
-          <StatusDot
-            tone={oauthConfigured ? "success" : "neutral"}
-            label={oauthConfigured ? "Configured" : "Not configured"}
-          />
-        </button>
-
-        {oauthExpanded && (
-          <div className="mt-4 space-y-4 pl-5">
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-              <Input
-                label="OAuth Client ID"
-                value={googleClientId}
-                disabled={!isAdmin}
-                onChange={(e) => setGoogleClientId(e.target.value)}
-                placeholder="1234567890-abc.apps.googleusercontent.com"
-                className="font-mono text-[12px]"
-              />
-              <Input
-                label="OAuth Client Secret"
-                type="password"
-                value={googleClientSecret}
-                disabled={!isAdmin}
-                onChange={(e) => setGoogleClientSecret(e.target.value)}
-                placeholder={
-                  ws?.has_google_client_secret ? "••••••••••••" : "GOCSPX-..."
-                }
-              />
-              <Input
-                label="Redirect URI"
-                value={googleRedirectUri}
-                disabled={!isAdmin}
-                onChange={(e) => setGoogleRedirectUri(e.target.value)}
-                className="font-mono text-[12px]"
-              />
-              <div className="grid grid-cols-2 gap-2.5">
-                <Input
-                  label="Vertex Project ID"
-                  value={vertexProjectId}
-                  disabled={!isAdmin}
-                  onChange={(e) => setVertexProjectId(e.target.value)}
-                  placeholder="gcp-project-id"
-                  className="font-mono text-[12px]"
-                />
-                <Select
-                  label="Vertex Location"
-                  value={vertexLocation}
-                  disabled={!isAdmin}
-                  onChange={(e) => setVertexLocation(e.target.value)}
-                  options={VERTEX_LOCATIONS.map((loc) => ({
-                    value: loc,
-                    label: loc,
-                  }))}
-                />
-              </div>
-            </div>
-
-            <label className="flex items-center gap-2 text-[13px] text-[var(--ink-secondary)] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={vertexEnabled}
-                onChange={(e) => setVertexEnabled(e.target.checked)}
-                className="h-4 w-4 accent-[var(--accent)]"
-              />
-              <span>Use my Google OAuth session for Vertex AI</span>
-            </label>
-
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <div className="flex items-center gap-3">
-                <Link
-                  href="/integrations?tab=google"
-                  className="text-[12.5px] text-[var(--accent)] hover:underline"
-                >
-                  Open Google Workspace tab
-                </Link>
-                {isAdmin && ws?.has_google_client_secret && (
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    className="text-[var(--ink-muted)] hover:text-[var(--status-danger)]"
-                    onClick={() => void handleSaveGoogleConfig(true)}
-                    loading={savingGoogle}
-                  >
-                    Clear secret
-                  </Button>
-                )}
-              </div>
-              <div className="flex items-center gap-2">
-                <Button
-                  variant="outline"
-                  size="xs"
-                  loading={savingByok}
-                  onClick={() => void handleSaveByok(false)}
-                >
-                  Save Vertex preference
-                </Button>
-                {isAdmin && (
-                  <Button
-                    variant="primary"
-                    size="xs"
-                    loading={savingGoogle}
-                    onClick={() => void handleSaveGoogleConfig(false)}
-                  >
-                    <Save className="h-3.5 w-3.5" />
-                    Save OAuth config
-                  </Button>
-                )}
-              </div>
-            </div>
-          </div>
-        )}
-      </section>
-
-      {/* 5. Collapsible Antigravity Local SDK */}
+      {/* 4. Collapsible Antigravity Local SDK */}
       <section className="py-5">
         <button
           type="button"

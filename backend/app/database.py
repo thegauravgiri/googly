@@ -210,6 +210,32 @@ def _run_schema_migrations(sync_conn: Any) -> None:
                 text("ALTER TABLE kb_documents ADD COLUMN embedding_content_hash VARCHAR(64)")
             )
 
+    if "memories" in table_names:
+        mem_cols = {col["name"] for col in inspector.get_columns("memories")}
+        if "embedding_json" not in mem_cols:
+            sync_conn.execute(text("ALTER TABLE memories ADD COLUMN embedding_json TEXT"))
+        if "embedding_model" not in mem_cols:
+            sync_conn.execute(text("ALTER TABLE memories ADD COLUMN embedding_model VARCHAR(80)"))
+        if "embedding_content_hash" not in mem_cols:
+            sync_conn.execute(
+                text("ALTER TABLE memories ADD COLUMN embedding_content_hash VARCHAR(64)")
+            )
+        if "last_accessed_at" not in mem_cols:
+            sync_conn.execute(text("ALTER TABLE memories ADD COLUMN last_accessed_at DATETIME"))
+        if "access_count" not in mem_cols:
+            sync_conn.execute(
+                text("ALTER TABLE memories ADD COLUMN access_count INTEGER NOT NULL DEFAULT 0")
+            )
+
+    if "chats" in table_names:
+        chat_cols = {col["name"] for col in inspector.get_columns("chats")}
+        if "summary_md" not in chat_cols:
+            sync_conn.execute(text("ALTER TABLE chats ADD COLUMN summary_md TEXT"))
+        if "summary_message_count" not in chat_cols:
+            sync_conn.execute(
+                text("ALTER TABLE chats ADD COLUMN summary_message_count INTEGER NOT NULL DEFAULT 0")
+            )
+
 
 async def init_db(target_engine: AsyncEngine | None = None) -> None:
     """Create all tables idempotently (registers all 17 ORM models) and apply safe migrations."""

@@ -206,6 +206,13 @@ class Memory(Base):
         String(36), ForeignKey("event_spaces.id", ondelete="SET NULL"), nullable=True, index=True
     )
     pinned: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    embedding_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    embedding_model: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    embedding_content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_accessed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    access_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow
     )
@@ -214,3 +221,35 @@ class Memory(Base):
     )
 
     owner = relationship("User", back_populates="memories")
+
+    @property
+    def embedding_vector(self) -> list[float] | None:
+        raw = self.embedding_json
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(parsed, list) or not parsed:
+            return None
+        try:
+            return [float(x) for x in parsed]
+        except (TypeError, ValueError):
+            return None
+
+    def set_embedding(
+        self,
+        vec: list[float] | None,
+        model: str | None,
+        content_hash: str | None,
+    ) -> None:
+        if not vec:
+            self.embedding_json = None
+            self.embedding_model = None
+            self.embedding_content_hash = None
+            return
+        rounded = [round(float(x), 6) for x in vec]
+        self.embedding_json = json.dumps(rounded, separators=(",", ":"))
+        self.embedding_model = model
+        self.embedding_content_hash = content_hash
