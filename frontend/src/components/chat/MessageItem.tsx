@@ -57,22 +57,36 @@ function rewriteLegacyKbCitations(
   citations?: CitationOut[]
 ): string {
   if (!content) return content;
-  // Unwrap inline Markdown links that an LLM mistakenly wrapped in code backticks
-  const unwrapped = content.replace(
-    /`+\s*\[([^\]]+)\]\((\/kb\/[^)\s]+)\)\s*`+/g,
-    "[$1]($2)"
+
+  // 1. Replace legacy [KB-N] tokens (including any surrounding code backticks)
+  //    with direct clickable Markdown links to /kb/<doc_id>.
+  let out = content.replace(
+    /`*\s*\[KB-(\d+)\]\s*`*/gi,
+    (_match, rawIdx: string) => {
+      const idx = Number(rawIdx);
+      const cit =
+        Number.isInteger(idx) && idx >= 1 && citations
+          ? citations[idx - 1]
+          : undefined;
+      if (!cit) return "";
+      const target =
+        cit.kb_url || `/kb/${encodeURIComponent(cit.doc_id || cit.slug)}`;
+      const safeTitle = (cit.title || "Document").replace(/[\[\]]/g, "");
+      return `[${safeTitle}](${target})`;
+    }
   );
-  return unwrapped.replace(/\[KB-(\d+)\]/gi, (_match, rawIdx: string) => {
-    const idx = Number(rawIdx);
-    const cit =
-      Number.isInteger(idx) && idx >= 1 && citations
-        ? citations[idx - 1]
-        : undefined;
-    if (!cit) return "";
-    const target = cit.kb_url || `/kb/${encodeURIComponent(cit.doc_id || cit.slug)}`;
-    const safeTitle = (cit.title || "Document").replace(/[\[\]]/g, "");
-    return `[${safeTitle}](${target})`;
-  });
+
+  // 2. Unwrap any backtick-wrapped /kb/ Markdown links (including multi-link
+  //    backtick spans like `[A](/kb/1), [B](/kb/2)`).
+  out = out.replace(
+    /`+([^`]*\[[^\]]+\]\(\/kb\/[^)\s]+\)[^`]*)`+/g,
+    "$1"
+  );
+
+  // 3. Clean up any trailing/double comma left if an out-of-range [KB-N] was stripped.
+  out = out.replace(/,\s*(?=[,|)\n]|$)/g, "");
+
+  return out;
 }
 
 function getEvidenceDotColor(tag: string): string {
