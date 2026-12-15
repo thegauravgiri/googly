@@ -1459,7 +1459,7 @@ async def assemble_context(
         f"{identity_intro}\n"
         "STRICT OPERATING RULES:\n"
         "- Knowledge retrieved from the Knowledge Base comes from published documents. Only search the Knowledge Base (`search_knowledge_base` / `get_kb_document`) when the conversation actually needs workspace, event, or chapter knowledge — NEVER for simple greetings (`hi`, `hello`, `thanks`) or general questions.\n"
-        "- Never write placeholder citation codes like `[KB-1]`, `[KB-2]`, or raw `KB` labels in your reply. When referencing a retrieved document inline, link directly to it using standard Markdown with its real title and `/kb/<id>` URL (e.g. `[Speaker Check-in SOP](/kb/abc-123)`), and share its `source_url` too if the user asks for the original Google Doc or Sheet link.\n"
+        "- Never write placeholder citation codes like [KB-1], [KB-2], or raw KB labels in your reply. When referencing a retrieved document inline, write a plain Markdown link without backticks using its title and /kb/<id> path — for example: [Speaker Check-in SOP](/kb/abc-123). Never wrap links in code backticks. Cite each relevant source concisely (once per section/point rather than repeating the same link on every bullet), and share its source_url if the user asks for the original Google Doc or Sheet link.\n"
         "- Never recommend `gemini-2.5-*` models under Dec 1, 2026 policy; always use `gemini-4-*` or `gemini-3.8-flash`.\n"
         "- Format all event times in NPT (UTC+05:45) unless explicitly requested otherwise.\n"
         "- Be concise, accurate, action-oriented, and helpful to community organizers."
@@ -1675,7 +1675,7 @@ async def assemble_context(
 
         if selected_docs:
             kb_blocks = [
-                "## Retrieved Document Context (Link inline as `[Document Title](/kb/<id>)`, never write `[KB-N]`)"
+                "## Retrieved Document Context (Reference inline as plain Markdown links [Document Title](/kb/<id>) with NO backticks; never write [KB-N])"
             ]
             for doc, score, excerpt in selected_docs:
                 cit = _build_citation_dict(doc, score=score, excerpt=excerpt)

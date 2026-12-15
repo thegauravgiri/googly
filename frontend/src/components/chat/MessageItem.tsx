@@ -57,7 +57,12 @@ function rewriteLegacyKbCitations(
   citations?: CitationOut[]
 ): string {
   if (!content) return content;
-  return content.replace(/\[KB-(\d+)\]/gi, (_match, rawIdx: string) => {
+  // Unwrap inline Markdown links that an LLM mistakenly wrapped in code backticks
+  const unwrapped = content.replace(
+    /`+\s*\[([^\]]+)\]\((\/kb\/[^)\s]+)\)\s*`+/g,
+    "[$1]($2)"
+  );
+  return unwrapped.replace(/\[KB-(\d+)\]/gi, (_match, rawIdx: string) => {
     const idx = Number(rawIdx);
     const cit =
       Number.isInteger(idx) && idx >= 1 && citations
