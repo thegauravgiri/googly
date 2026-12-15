@@ -116,7 +116,7 @@ def is_conversational_message(text: str) -> bool:
         return True
     cleaned = re.sub(r"[^\w\s']", " ", raw.lower())
     normalized = re.sub(r"\s+", " ", cleaned).strip()
-    if not normalized:
+    if not normalized or len(normalized) <= 1:
         return True
     if normalized in _EXACT_CONVERSATIONAL:
         return True
@@ -468,6 +468,7 @@ async def search_memories(
     limit: int | None = 6,
     min_score: float = 0.15,
     touch_access: bool = False,
+    allow_lazy_embed: bool = False,
 ) -> list[MemorySearchHit]:
     """Hybrid semantic + lexical + recency retrieval across visible memories."""
     vis_cond = await _build_memory_visibility_condition(
@@ -500,24 +501,25 @@ async def search_memories(
         ]
         return hits[:limit] if limit is not None else hits
 
-    # Compute query embedding first; if unavailable, skip lazy candidate embedding cleanly.
+    # Only compute query/lazy embeddings if lazy indexing is requested or any candidate already has an embedding.
     query_vec: list[float] | None = None
-    try:
-        q_emb = await embeddings_mod.embed_text(
-            db,
-            user,
-            cleaned_q,
-            task_type="RETRIEVAL_QUERY",
-        )
-        if q_emb is not None:
-            query_vec = q_emb[0]
-    except Exception:
-        query_vec = None
+    if allow_lazy_embed or any(m.embedding_vector is not None for m in candidates):
+        try:
+            q_emb = await embeddings_mod.embed_text(
+                db,
+                user,
+                cleaned_q,
+                task_type="RETRIEVAL_QUERY",
+            )
+            if q_emb is not None:
+                query_vec = q_emb[0]
+        except Exception:
+            query_vec = None
 
-    if query_vec is not None:
+    if allow_lazy_embed and query_vec is not None:
         lazy_count = 0
         for m in candidates:
-            if lazy_count >= 10:
+            if lazy_count >= 5:
                 break
             if m.embedding_vector is None:
                 try:
@@ -628,5 +630,6 @@ async def select_memories_for_context(
         limit=5,
         min_score=0.22,
         touch_access=False,
+        allow_lazy_embed=False,
     )
     return global_pinned, user_pinned, [h.memory for h in hits]

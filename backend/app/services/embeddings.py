@@ -211,7 +211,10 @@ async def embed_text(
         return None
 
     try:
-        client = create_genai_client(resolved)
+        try:
+            client = create_genai_client(resolved, timeout_ms=10_000, retry_attempts=1)
+        except TypeError:
+            client = create_genai_client(resolved)
         config = types.EmbedContentConfig(
             task_type=task_type,
             output_dimensionality=dims,

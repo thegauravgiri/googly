@@ -620,3 +620,78 @@ async def test_google_sheet_multitab_extraction(test_session_factory, monkeypatc
         assert "| 09:00 | Keynote |" in kb_md
         assert "## Budget" in kb_md
         assert "| Catering | 45000 |" in kb_md
+
+
+@pytest.mark.asyncio
+async def test_no_inline_embedding_burst_and_client_timeouts(
+    test_session_factory, monkeypatch
+) -> None:
+    from app.services.ai_provider import ResolvedAiCredentials, create_genai_client
+
+    # 1. Single-char typos are treated as conversational
+    assert is_conversational_message("i") is True
+    assert is_conversational_message("k") is True
+
+    # 2. Client timeout and retry bounds are configured properly
+    default_client = create_genai_client(
+        ResolvedAiCredentials(source="byok", api_key="AIzaSyDummyTestKey1234567890")
+    )
+    fast_client = create_genai_client(
+        ResolvedAiCredentials(source="byok", api_key="AIzaSyDummyTestKey1234567890"),
+        timeout_ms=10_000,
+        retry_attempts=1,
+    )
+    try:
+        assert default_client._api_client._http_options.timeout == 60_000
+        assert default_client._api_client._http_options.retry_options.attempts == 2
+        assert fast_client._api_client._http_options.timeout == 10_000
+        assert fast_client._api_client._http_options.retry_options.attempts == 1
+    finally:
+        default_client.close()
+        fast_client.close()
+
+    # 3. select_memories_for_context makes 0 embed_text calls when unpinned memories have no embeddings yet
+    embed_calls = {"count": 0}
+
+    async def spy_embed(*args, **kwargs):
+        embed_calls["count"] += 1
+        return None
+
+    monkeypatch.setattr(embeddings_mod, "embed_text", spy_embed)
+
+    async with test_session_factory() as db:
+        admin = (
+            await db.execute(select(User).where(User.email == settings.googly_admin_email))
+        ).scalar_one()
+        now = utcnow()
+        db.add(
+            Memory(
+                scope="user",
+                owner_id=admin.id,
+                category="preference",
+                content="Organizer likes afternoon sponsor meetings.",
+                pinned=False,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        chat = Chat(
+            title="Timeout Check",
+            owner_id=admin.id,
+            model=settings.default_gemini_model,
+            event_space_id=None,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(chat)
+        await db.commit()
+        await db.refresh(chat)
+
+        _gp, _up, rel = await select_memories_for_context(
+            db,
+            user=admin,
+            chat=chat,
+            user_prompt="When should we schedule sponsor meetings?",
+        )
+        assert embed_calls["count"] == 0
+        assert any("sponsor meetings" in m.content for m in rel)
