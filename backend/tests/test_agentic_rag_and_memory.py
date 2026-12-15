@@ -164,8 +164,11 @@ async def test_dynamic_kb_tool_emits_citations(test_session_factory) -> None:
             turn_side_effects=side_effects,
         )
         assert res["total"] >= 1
-        assert res["hits"][0]["citation_key"] == "[KB-1]"
-        assert any(c["slug"] == "speaker-checkin-sop" for c in side_effects["citations"])
+        assert res["hits"][0]["url"].startswith("/kb/")
+        assert any(
+            c["slug"] == "speaker-checkin-sop" and c["kb_url"].startswith("/kb/")
+            for c in side_effects["citations"]
+        )
         assert any(ev[0] == "citations" for ev in side_effects["sse_events"])
 
 

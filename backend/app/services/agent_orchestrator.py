@@ -695,6 +695,32 @@ def _builtin_function_declarations(
     return decls
 
 
+def _doc_source_url(doc: KbDocument) -> str | None:
+    src = (doc.source_path or "").strip()
+    if src.startswith("http://") or src.startswith("https://"):
+        return src
+    return None
+
+
+def _build_citation_dict(
+    doc: KbDocument,
+    *,
+    score: float,
+    excerpt: str,
+) -> dict[str, Any]:
+    return {
+        "doc_id": doc.id,
+        "slug": doc.slug,
+        "title": doc.title,
+        "evidence_tag": doc.evidence_tag,
+        "excerpt": excerpt,
+        "score": round(float(score), 4),
+        "kb_url": f"/kb/{doc.id}",
+        "source_url": _doc_source_url(doc),
+        "google_doc_id": doc.google_doc_id,
+    }
+
+
 def _record_kb_citation(
     turn_side_effects: dict[str, list[Any]] | None,
     doc: KbDocument,
@@ -702,7 +728,7 @@ def _record_kb_citation(
     score: float = 1.0,
     excerpt: str | None = None,
 ) -> int:
-    """Append a retrieved KB document to turn_side_effects['citations'] if unseen and return 1-based index."""
+    """Append a retrieved document to turn_side_effects['citations'] if unseen and return 1-based index."""
     if turn_side_effects is None:
         return 1
     cits = turn_side_effects.setdefault("citations", [])
@@ -710,14 +736,11 @@ def _record_kb_citation(
         if existing.get("doc_id") == doc.id:
             return idx
     cits.append(
-        {
-            "doc_id": doc.id,
-            "slug": doc.slug,
-            "title": doc.title,
-            "evidence_tag": doc.evidence_tag,
-            "excerpt": (excerpt if excerpt is not None else doc.content_md[:320]).strip(),
-            "score": round(float(score), 4),
-        }
+        _build_citation_dict(
+            doc,
+            score=score,
+            excerpt=(excerpt if excerpt is not None else doc.content_md[:320]).strip(),
+        )
     )
     return len(cits)
 
@@ -757,15 +780,16 @@ async def _execute_builtin_tool(
         )
         formatted_hits: list[dict[str, Any]] = []
         for h in hits:
-            cit_idx = _record_kb_citation(
+            _record_kb_citation(
                 turn_side_effects, h.document, score=h.score, excerpt=h.excerpt
             )
             formatted_hits.append(
                 {
-                    "citation_key": f"[KB-{cit_idx}]",
                     "id": h.document.id,
                     "slug": h.document.slug,
                     "title": h.document.title,
+                    "url": f"/kb/{h.document.id}",
+                    "source_url": _doc_source_url(h.document),
                     "status": h.document.status,
                     "event_space_id": h.document.event_space_id,
                     "excerpt": h.excerpt,
@@ -785,13 +809,14 @@ async def _execute_builtin_tool(
         doc = await get_kb_doc_by_id_or_slug(db, str(args.get("id_or_slug") or ""))
         if doc is None:
             return {"error": f"KB document '{args.get('id_or_slug')}' not found"}
-        cit_idx = _record_kb_citation(turn_side_effects, doc, score=10.0)
+        _record_kb_citation(turn_side_effects, doc, score=10.0)
         _emit_citations_sse(turn_side_effects)
         return {
-            "citation_key": f"[KB-{cit_idx}]",
             "id": doc.id,
             "slug": doc.slug,
             "title": doc.title,
+            "url": f"/kb/{doc.id}",
+            "source_url": _doc_source_url(doc),
             "status": doc.status,
             "content_md": doc.content_md,
             "tags": doc.tags,
@@ -1434,7 +1459,7 @@ async def assemble_context(
         f"{identity_intro}\n"
         "STRICT OPERATING RULES:\n"
         "- Knowledge retrieved from the Knowledge Base comes from published documents. Only search the Knowledge Base (`search_knowledge_base` / `get_kb_document`) when the conversation actually needs workspace, event, or chapter knowledge — NEVER for simple greetings (`hi`, `hello`, `thanks`) or general questions.\n"
-        "- Cite retrieved Knowledge Base sources inline using `[KB-1]`, `[KB-2]`, etc., only when you actually retrieved or referenced them.\n"
+        "- Never write placeholder citation codes like `[KB-1]`, `[KB-2]`, or raw `KB` labels in your reply. When referencing a retrieved document inline, link directly to it using standard Markdown with its real title and `/kb/<id>` URL (e.g. `[Speaker Check-in SOP](/kb/abc-123)`), and share its `source_url` too if the user asks for the original Google Doc or Sheet link.\n"
         "- Never recommend `gemini-2.5-*` models under Dec 1, 2026 policy; always use `gemini-4-*` or `gemini-3.8-flash`.\n"
         "- Format all event times in NPT (UTC+05:45) unless explicitly requested otherwise.\n"
         "- Be concise, accurate, action-oriented, and helpful to community organizers."
@@ -1650,22 +1675,15 @@ async def assemble_context(
 
         if selected_docs:
             kb_blocks = [
-                "## Retrieved Global Knowledge Base Context (Cite inline as [KB-N])"
+                "## Retrieved Document Context (Link inline as `[Document Title](/kb/<id>)`, never write `[KB-N]`)"
             ]
-            for idx, (doc, score, excerpt) in enumerate(selected_docs, start=1):
-                citations.append(
-                    {
-                        "doc_id": doc.id,
-                        "slug": doc.slug,
-                        "title": doc.title,
-                        "evidence_tag": doc.evidence_tag,
-                        "excerpt": excerpt,
-                        "score": round(float(score), 4),
-                    }
-                )
+            for doc, score, excerpt in selected_docs:
+                cit = _build_citation_dict(doc, score=score, excerpt=excerpt)
+                citations.append(cit)
                 body_snippet = doc.content_md[:3600].strip()
+                src_note = f" | source_url: {cit['source_url']}" if cit.get("source_url") else ""
                 kb_blocks.append(
-                    f"### [KB-{idx}] {doc.title} (`{doc.slug}` | category: {doc.category} | evidence: {doc.evidence_tag})\n"
+                    f"### {doc.title} (url: /kb/{doc.id}{src_note})\n"
                     f"{body_snippet}"
                 )
             sections.append("\n\n".join(kb_blocks))

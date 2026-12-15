@@ -479,6 +479,9 @@ export interface CitationOut {
   evidence_tag: EvidenceTag;
   excerpt?: string;
   score?: number;
+  kb_url?: string;
+  source_url?: string | null;
+  google_doc_id?: string | null;
 }
 
 export interface ToolCallOut {

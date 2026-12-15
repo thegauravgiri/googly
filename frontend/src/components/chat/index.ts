@@ -2,6 +2,7 @@ export { ArtifactCanvas } from "./ArtifactCanvas";
 export { ChatComposer } from "./ChatComposer";
 export { ChatWorkspace } from "./ChatWorkspace";
 export { ContextInspector } from "./ContextInspector";
+export { KbDocumentViewer } from "./KbDocumentViewer";
 export { MessageItem } from "./MessageItem";
 export { ShareModal } from "./ShareModal";
 export { ToolCallAccordion } from "./ToolCallAccordion";

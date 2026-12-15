@@ -54,6 +54,7 @@ export interface ContextInspectorProps {
   activeArtifactId?: string | null;
   onAttachAsset?: (asset: ChatAsset) => void;
   onOpenArtifact?: (artifact: ChatArtifact) => void;
+  onOpenKbDoc?: (docIdOrSlug: string) => void;
   onOpenShare?: () => void;
   canManageShare?: boolean;
 }
@@ -71,6 +72,7 @@ export function ContextInspector({
   activeArtifactId,
   onAttachAsset,
   onOpenArtifact,
+  onOpenKbDoc,
   onOpenShare,
   canManageShare = false,
 }: ContextInspectorProps) {
@@ -217,11 +219,34 @@ export function ContextInspector({
                         </div>
                         <Link
                           href={`/kb/${cit.doc_id || cit.slug}`}
+                          onClick={(e) => {
+                            if (
+                              onOpenKbDoc &&
+                              !e.metaKey &&
+                              !e.ctrlKey &&
+                              !e.shiftKey &&
+                              !e.altKey
+                            ) {
+                              e.preventDefault();
+                              onOpenKbDoc(cit.doc_id || cit.slug);
+                            }
+                          }}
                           className="mt-1.5 flex items-center justify-between gap-1 text-[13px] font-medium text-[var(--ink-primary)] hover:text-[var(--accent)]"
                         >
                           <span className="truncate">{cit.title}</span>
                           <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />
                         </Link>
+                        {cit.source_url && (
+                          <a
+                            href={cit.source_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="mt-1 inline-flex items-center gap-1 text-[11.5px] text-[var(--accent)] hover:underline"
+                          >
+                            <span>Open original document</span>
+                            <ArrowUpRight className="h-3 w-3" />
+                          </a>
+                        )}
                         {cit.excerpt && (
                           <p className="mt-1 line-clamp-3 text-[12px] leading-relaxed text-[var(--ink-secondary)]">
                             {cit.excerpt}

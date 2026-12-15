@@ -12,6 +12,7 @@ import {
   Copy,
   Download,
   ExternalLink,
+  FileText,
   FileUp,
   ImagePlus,
   Layout,
@@ -43,11 +44,30 @@ export interface MessageItemProps {
   thoughtText?: string | null;
   generatedAssets?: ChatAsset[];
   onSelectCitation?: (citation: CitationOut) => void;
+  onOpenKbDoc?: (docIdOrSlug: string) => void;
   onPromoteToKb?: (message: MessageOut) => void;
   onSaveToMemory?: (message: MessageOut) => void;
   onOpenArtifact?: (artifact: ChatArtifact) => void;
   onAttachAsset?: (asset: ChatAsset) => void;
   readOnlyActions?: boolean;
+}
+
+function rewriteLegacyKbCitations(
+  content: string,
+  citations?: CitationOut[]
+): string {
+  if (!content) return content;
+  return content.replace(/\[KB-(\d+)\]/gi, (_match, rawIdx: string) => {
+    const idx = Number(rawIdx);
+    const cit =
+      Number.isInteger(idx) && idx >= 1 && citations
+        ? citations[idx - 1]
+        : undefined;
+    if (!cit) return "";
+    const target = cit.kb_url || `/kb/${encodeURIComponent(cit.doc_id || cit.slug)}`;
+    const safeTitle = (cit.title || "Document").replace(/[\[\]]/g, "");
+    return `[${safeTitle}](${target})`;
+  });
 }
 
 function getEvidenceDotColor(tag: string): string {
@@ -263,6 +283,7 @@ export function MessageItem({
   thoughtText,
   generatedAssets,
   onSelectCitation,
+  onOpenKbDoc,
   onPromoteToKb,
   onSaveToMemory,
   onOpenArtifact,
@@ -271,6 +292,11 @@ export function MessageItem({
 }: MessageItemProps) {
   const [copied, setCopied] = useState(false);
   const [showThought, setShowThought] = useState(false);
+
+  const renderedContent = useMemo(
+    () => rewriteLegacyKbCitations(message.content || "", message.citations),
+    [message.content, message.citations]
+  );
 
   const handleCopy = async () => {
     try {
@@ -394,24 +420,49 @@ export function MessageItem({
         )}
 
         {/* Assistant Markdown Prose */}
-        {message.content ? (
+        {renderedContent ? (
           <div className="googly-prose">
             <ReactMarkdown
               remarkPlugins={[remarkGfm]}
               components={{
-                a: ({ href, children, ...props }) => (
-                  <a
-                    href={href}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    {...props}
-                  >
-                    {children}
-                  </a>
-                ),
+                a: ({ href, children, ...props }) => {
+                  const rawHref = (href || "").trim();
+                  const kbMatch = rawHref.match(/^\/kb\/([^/?#]+)/);
+                  if (kbMatch && onOpenKbDoc) {
+                    const docIdOrSlug = decodeURIComponent(kbMatch[1]);
+                    return (
+                      <a
+                        href={rawHref}
+                        onClick={(e) => {
+                          if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
+                            return;
+                          }
+                          e.preventDefault();
+                          onOpenKbDoc(docIdOrSlug);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-[5px] bg-[var(--bg-hover)] px-1.5 py-0.5 text-[12.5px] font-medium text-[var(--ink-primary)] no-underline transition-colors hover:bg-[var(--bg-active)] align-baseline"
+                        title="View document"
+                        {...props}
+                      >
+                        <FileText className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" />
+                        <span>{children}</span>
+                      </a>
+                    );
+                  }
+                  return (
+                    <a
+                      href={href}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      {...props}
+                    >
+                      {children}
+                    </a>
+                  );
+                },
               }}
             >
-              {message.content}
+              {renderedContent}
             </ReactMarkdown>
             {isStreaming && (
               <span className="ml-0.5 inline-block h-3.5 w-1.5 align-middle bg-[var(--ink-muted)] animate-pulse rounded-[1px]" />
@@ -450,20 +501,45 @@ export function MessageItem({
           </div>
         )}
 
-        {/* Quiet Inline Citations */}
+        {/* Direct Document Citations */}
         {message.citations && message.citations.length > 0 && (
           <div className="mt-3 flex flex-wrap items-center gap-1.5">
-            {message.citations.map((cit, i) => (
-              <button
-                key={`${cit.doc_id || cit.slug}-${i}`}
-                type="button"
-                onClick={() => onSelectCitation?.(cit)}
-                className="inline-flex items-center gap-1.5 rounded-[6px] bg-[var(--bg-hover)] px-2 py-0.5 text-[12px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-active)] hover:text-[var(--ink-primary)] cursor-pointer"
-                title={cit.title}
-              >
-                <span className="max-w-[200px] truncate">{cit.title}</span>
-              </button>
-            ))}
+            {message.citations.map((cit, i) => {
+              const target = cit.doc_id || cit.slug;
+              return (
+                <div
+                  key={`${target}-${i}`}
+                  className="inline-flex items-center rounded-[6px] bg-[var(--bg-hover)] text-[12px] text-[var(--ink-secondary)]"
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (onOpenKbDoc && target) {
+                        onOpenKbDoc(target);
+                      } else {
+                        onSelectCitation?.(cit);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-[6px] px-2 py-0.5 transition-colors hover:bg-[var(--bg-active)] hover:text-[var(--ink-primary)] cursor-pointer"
+                    title={`View ${cit.title}`}
+                  >
+                    <FileText className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" />
+                    <span className="max-w-[220px] truncate">{cit.title}</span>
+                  </button>
+                  {cit.source_url && (
+                    <a
+                      href={cit.source_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center border-l border-[var(--border-hairline)] px-1.5 py-0.5 text-[var(--ink-muted)] transition-colors hover:text-[var(--ink-primary)]"
+                      title="Open original Google Doc or source link"
+                    >
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
 

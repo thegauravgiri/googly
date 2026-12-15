@@ -44,6 +44,7 @@ import { useWorkspaceShell } from "@/components/layout";
 import { ArtifactCanvas } from "./ArtifactCanvas";
 import { ChatComposer } from "./ChatComposer";
 import { ContextInspector } from "./ContextInspector";
+import { KbDocumentViewer } from "./KbDocumentViewer";
 import { PromoteToKbModal, SaveMemoryModal } from "./MessageActionModals";
 import { MessageItem } from "./MessageItem";
 import { ShareModal } from "./ShareModal";
@@ -86,6 +87,7 @@ export function ChatWorkspace({
   const [activeArtifact, setActiveArtifact] = useState<ChatArtifact | null>(
     null
   );
+  const [activeKbDocId, setActiveKbDocId] = useState<string | null>(null);
 
   // Catalog state
   const [models, setModels] = useState<ModelDescriptor[]>(DEFAULT_GEMINI_MODELS);
@@ -300,6 +302,14 @@ export function ChatWorkspace({
     const norm = normalizeArtifact(artifact);
     setThreadArtifacts((prev) => upsertArtifact(prev, norm));
     setActiveArtifact(norm);
+    setActiveKbDocId(null);
+    setInspectorOpen(false);
+  }, []);
+
+  const handleOpenKbDoc = useCallback((docIdOrSlug: string) => {
+    if (!docIdOrSlug) return;
+    setActiveKbDocId(docIdOrSlug);
+    setActiveArtifact(null);
     setInspectorOpen(false);
   }, []);
 
@@ -511,7 +521,12 @@ export function ChatWorkspace({
   };
 
   const handleSelectCitation = (cit: CitationOut) => {
-    setHighlightedDocId(cit.doc_id || cit.slug);
+    const target = cit.doc_id || cit.slug;
+    if (target) {
+      handleOpenKbDoc(target);
+      return;
+    }
+    setHighlightedDocId(target);
     setActiveArtifact(null);
     setInspectorOpen(true);
   };
@@ -667,6 +682,7 @@ export function ChatWorkspace({
                     setActiveArtifact(null);
                   } else {
                     setActiveArtifact(latestArtifact);
+                    setActiveKbDocId(null);
                     setInspectorOpen(false);
                   }
                 }}
@@ -702,7 +718,10 @@ export function ChatWorkspace({
               onClick={() => {
                 setInspectorOpen((prev) => {
                   const next = !prev;
-                  if (next) setActiveArtifact(null);
+                  if (next) {
+                    setActiveArtifact(null);
+                    setActiveKbDocId(null);
+                  }
                   return next;
                 });
               }}
@@ -798,6 +817,7 @@ export function ChatWorkspace({
                         msg.id === lastAssistantId && !isStreaming
                       }
                       onSelectCitation={handleSelectCitation}
+                      onOpenKbDoc={handleOpenKbDoc}
                       onPromoteToKb={(m) => setPromoteMsg(m)}
                       onSaveToMemory={(m) => setMemoryMsg(m)}
                       onOpenArtifact={handleOpenArtifact}
@@ -824,6 +844,7 @@ export function ChatWorkspace({
                       thoughtText={streamingAssistant.thought || null}
                       generatedAssets={streamingAssistant.generatedAssets}
                       onSelectCitation={handleSelectCitation}
+                      onOpenKbDoc={handleOpenKbDoc}
                       onOpenArtifact={handleOpenArtifact}
                       onAttachAsset={canEdit ? handleAttachFromCard : undefined}
                     />
@@ -864,6 +885,12 @@ export function ChatWorkspace({
         onClose={() => setActiveArtifact(null)}
       />
 
+      {/* Split-Pane Document Viewer */}
+      <KbDocumentViewer
+        docIdOrSlug={activeKbDocId}
+        onClose={() => setActiveKbDocId(null)}
+      />
+
       {/* Context Inspector Drawer (closed by default) */}
       <ContextInspector
         open={inspectorOpen}
@@ -878,6 +905,7 @@ export function ChatWorkspace({
         activeArtifactId={activeArtifact?.id || null}
         onAttachAsset={canEdit ? handleAttachFromCard : undefined}
         onOpenArtifact={handleOpenArtifact}
+        onOpenKbDoc={handleOpenKbDoc}
         canManageShare={canManageShare}
         onOpenShare={() => setShareOpen(true)}
       />
